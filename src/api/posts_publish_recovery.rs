@@ -2,21 +2,24 @@
 //!
 //! Meta's `/threads_publish` endpoint sometimes returns an error response
 //! (HTTP 5xx with error code 10, "Application does not have permission for
-//! this action") even though the container was actually published. Per the
-//! Threads API troubleshooting docs (section "Publishing Does Not Return a
-//! Media ID"), the canonical recovery strategy is to check the container's
-//! status and, if it flipped to PUBLISHED, locate the resulting post among
-//! the user's recent posts.
+//! this action") even though the container was actually published. A server
+//! error or a lost connection can hide a success too. Per the Threads API
+//! troubleshooting docs (section "Publishing Does Not Return a Media ID"), the
+//! canonical recovery strategy is to check the container's status and, if it
+//! flipped to PUBLISHED, locate the resulting post.
 
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
+use crate::api::posts::is_unreadable_success;
 use crate::client::Client;
-use crate::error;
+use crate::constants;
+use crate::error::{self, Error};
+use crate::http::Retry;
 use crate::types::{
-    CarouselPostContent, ContainerId, ImagePostContent, MediaType, Post, PostId, PostsOptions,
-    TextPostContent, UserId, VideoPostContent,
+    CarouselPostContent, ContainerContent, ContainerId, ImagePostContent, MediaType, Post, PostId,
+    PostsOptions, TextPostContent, UserId, VideoPostContent,
 };
 
 /// Negative buffer applied to the publish-start timestamp when querying
@@ -25,191 +28,195 @@ use crate::types::{
 /// collisions with prior unrelated publishes.
 const PUBLISH_RECOVERY_WINDOW: Duration = Duration::from_secs(5);
 
-/// Recovery polling bounds. Both gates (container status flip to PUBLISHED
-/// and the `/me/threads` index seeing our new post) can race with Meta
-/// returning the code-10 error response, so do a few brief polls before
-/// concluding the publish really failed. Total worst-case latency is
-/// `(MAX_RECOVERY_STATUS_POLLS + MAX_RECOVERY_LIST_POLLS - 2) *
-/// RECOVERY_POLL_INTERVAL`, kept small enough to not dominate caller-visible
-/// latency.
+/// Recovery polling bounds. Both the container's status and the list of the
+/// user's posts can lag behind the publish, so do a few brief polls before
+/// concluding anything.
 const MAX_RECOVERY_STATUS_POLLS: u32 = 5;
 const MAX_RECOVERY_LIST_POLLS: u32 = 3;
 const RECOVERY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Returns `true` if `code` is a Meta error code for which `/threads_publish`
-/// is known to sometimes report failure despite the container actually being
-/// published. Deliberately independent from the retry policy's permanent-code
-/// list in `http.rs`: "don't waste retries on this code" and "this publish
-/// may have secretly succeeded" are different judgments that happen to share
-/// code 10 today — adding a genuinely-failed permanent code to the retry list
-/// must not silently start triggering recovery polls here.
-fn is_publish_false_failure_code(code: u16) -> bool {
-    matches!(
-        code,
-        // GraphMethodException — "Application does not have permission for
-        // this action". Per the Threads API troubleshooting docs the publish
-        // may actually have succeeded when this is returned.
-        10
-    )
+/// What the container's status says about a publish that reported a failure.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    /// The post is live.
+    Published,
+    /// The container failed or expired, so nothing can go live any more.
+    Failed,
+    /// Neither is certain: the publish can still be running.
+    Unknown,
 }
 
 /// Returns `true` if `err` matches the documented Meta pattern where
-/// `/threads_publish` returns an error response despite the container
-/// actually being published.
-fn should_attempt_publish_recovery(err: &error::Error) -> bool {
-    error::extract_base_fields(err).is_some_and(|fields| is_publish_false_failure_code(fields.code))
+/// `/threads_publish` returns an error response (code 10) despite the container
+/// actually being published, or a success response without a usable ID.
+/// Deliberately independent from the retry policy's permanent-code list in
+/// `http.rs`: "don't waste retries on this code" and "this publish may have
+/// secretly succeeded" are different judgments that happen to share code 10.
+fn is_false_failure(err: &Error) -> bool {
+    is_unreadable_success(err)
+        || error::extract_base_fields(err)
+            .is_some_and(|fields| fields.code == constants::ERR_CODE_PERMISSION)
+}
+
+/// Returns `true` if the post may be live although the publish failed with
+/// `err`: a false failure, a server error, or no complete answer at all.
+fn may_be_live(err: &Error) -> bool {
+    is_false_failure(err) || error::may_have_worked(err)
 }
 
 impl Client {
-    /// Canonical post-publish-error glue for `create_*_post`: attempt
-    /// recovery and return the recovered post, or surface the original
-    /// publish error when recovery isn't possible.
-    ///
-    /// The matcher MUST be content-specific enough to be unique per request
-    /// even under concurrent publishes from the same user. See each
-    /// `*_matcher` helper for the per-type guarantees.
-    pub(crate) async fn recover_or_original(
-        &self,
-        container_id: &str,
-        publish_start: DateTime<Utc>,
-        publish_err: error::Error,
-        matches: impl Fn(&Post) -> bool,
-    ) -> crate::Result<Post> {
-        // Short-circuit for genuine failures (not code 10), avoiding an
-        // extra Meta round-trip.
-        if !should_attempt_publish_recovery(&publish_err) {
-            return Err(publish_err);
-        }
-
-        match self
-            .try_recover_published_post(container_id, publish_start, matches)
-            .await
-        {
-            Some(post) => {
-                tracing::info!(
-                    container_id,
-                    post_id = %post.id,
-                    "Recovered post after /threads_publish false failure"
-                );
-                Ok(post)
-            }
-            // Recovery couldn't help — surface the ORIGINAL publish error;
-            // that's what the caller needs to see.
-            None => Err(publish_err),
-        }
-    }
-
-    /// Implements the Meta-documented recovery flow for `/threads_publish`
-    /// calls that error out despite succeeding server-side:
+    /// Turn a failed publish into the post, if it is live after all, or into
+    /// the error for the caller:
     ///
     /// 1. Poll the container's status briefly until it flips to PUBLISHED.
-    ///    The publish response can arrive before the container's status row
-    ///    has been updated, so a single read can spuriously see FINISHED and
-    ///    mistake a successful publish for a real failure.
-    /// 2. List recent posts authored by this user since `publish_start`
-    ///    (minus a small skew buffer) and apply the caller-supplied matcher.
-    ///    The post can lag the container flip in the `/me/threads` index, so
-    ///    retry the list lookup briefly before giving up.
-    /// 3. Return the unique matching post, or `None` if zero or more than
-    ///    one post matches across all attempts.
-    async fn try_recover_published_post(
+    /// 2. Publish the container again. For a published container the API does
+    ///    not publish twice; it returns the ID of the existing post.
+    /// 3. If that is refused too, look for the post among the user's recent
+    ///    ones. Only a unique match for `content` counts.
+    pub(crate) async fn recover_publish(
         &self,
-        container_id: &str,
+        container_id: &ContainerId,
         publish_start: DateTime<Utc>,
-        matches: impl Fn(&Post) -> bool,
+        publish_err: Error,
+        content: Option<ContainerContent<'_>>,
+    ) -> crate::Result<Post> {
+        let outcome = if may_be_live(&publish_err) {
+            self.publish_outcome(container_id, is_false_failure(&publish_err))
+                .await
+        } else {
+            Outcome::Failed
+        };
+        match outcome {
+            Outcome::Published => {}
+            Outcome::Failed => {
+                return Err(Error::Publish {
+                    container_id: container_id.clone(),
+                    source: Box::new(publish_err),
+                });
+            }
+            Outcome::Unknown => {
+                return Err(Error::Publish {
+                    container_id: container_id.clone(),
+                    source: Box::new(error::not_temporary(publish_err)),
+                });
+            }
+        }
+
+        if let Ok(published) = self.post_publish(container_id).await {
+            tracing::info!(%container_id, post_id = %published.id, "Recovered post after a failed publish");
+            return self.finish_published(container_id, published).await;
+        }
+        if let Some(content) = content {
+            if let Some(post) = self.find_recent_post(publish_start, content).await {
+                tracing::info!(%container_id, post_id = %post.id, "Recovered post after a failed publish");
+                return Ok(post);
+            }
+        }
+        Err(Error::PostFetch {
+            post_id: None,
+            container_id: Some(container_id.clone()),
+            share_to_instagram_status: None,
+            source: Box::new(publish_err),
+        })
+    }
+
+    /// Poll the container's status until it settles what happened to a publish.
+    /// The publish response can arrive before the status is updated, so
+    /// FINISHED proves nothing.
+    async fn publish_outcome(&self, container_id: &ContainerId, false_failure: bool) -> Outcome {
+        // After a failure of the server, the polls are the retries
+        let retry = if false_failure {
+            Retry::Safe
+        } else {
+            Retry::Never
+        };
+        for attempt in 0..MAX_RECOVERY_STATUS_POLLS {
+            if attempt > 0 {
+                tokio::time::sleep(RECOVERY_POLL_INTERVAL).await;
+            }
+            match self.container_status(container_id, retry).await {
+                Ok(status) => match status.status.as_str() {
+                    constants::CONTAINER_STATUS_PUBLISHED => return Outcome::Published,
+                    constants::CONTAINER_STATUS_ERROR | constants::CONTAINER_STATUS_EXPIRED => {
+                        return Outcome::Failed;
+                    }
+                    _ => {}
+                },
+                Err(err) => {
+                    tracing::debug!(error = %err, "Recovery: failed to fetch container status");
+                    // Already retried, or no answer at all, which has cost the
+                    // publish all of its retries
+                    if false_failure || err.is_network() {
+                        return Outcome::Unknown;
+                    }
+                }
+            }
+        }
+        Outcome::Unknown
+    }
+
+    /// Find the post made from `content` since `publish_start`. Zero or more
+    /// than one match is `None`, as we would be guessing.
+    async fn find_recent_post(
+        &self,
+        publish_start: DateTime<Utc>,
+        content: ContainerContent<'_>,
     ) -> Option<Post> {
-        // Gate 1: poll until the container reports PUBLISHED. Terminal
-        // failure states (ERROR, EXPIRED) short-circuit to "not recovered" —
-        // the publish really didn't succeed.
-        if !self
-            .wait_for_container_published(&ContainerId::from(container_id))
-            .await
-        {
-            return None;
-        }
-
-        // Gate 2: poll the user's posts for a matching post. The container
-        // just flipped to PUBLISHED but indexing may lag slightly; retry
-        // briefly.
-        let user_id = self.user_id().await;
-        if user_id.is_empty() {
-            return None;
-        }
-        let since_ts = publish_start.timestamp() - PUBLISH_RECOVERY_WINDOW.as_secs() as i64;
-
+        let user_id = UserId::from(self.user_id().await);
         let opts = PostsOptions {
             limit: Some(25),
-            since: Some(since_ts),
-            before: None,
-            after: None,
-            until: None,
+            since: Some(publish_start.timestamp() - PUBLISH_RECOVERY_WINDOW.as_secs() as i64),
+            ..Default::default()
         };
 
         for attempt in 0..MAX_RECOVERY_LIST_POLLS {
             if attempt > 0 {
                 tokio::time::sleep(RECOVERY_POLL_INTERVAL).await;
             }
-
-            let posts = match self
-                .get_user_posts(&UserId::from(user_id.as_str()), Some(&opts))
-                .await
-            {
+            // The API keeps replies apart: /threads has none
+            let listed = if content.is_reply() {
+                let replies = self.get_user_replies(&user_id, Some(&opts)).await;
+                replies.map(|replies| replies.data)
+            } else {
+                let posts = self.get_user_posts(&user_id, Some(&opts)).await;
+                posts.map(|posts| posts.data)
+            };
+            let posts = match listed {
                 Ok(posts) => posts,
                 Err(err) => {
                     tracing::debug!(error = %err, "Recovery: failed to list recent posts");
                     return None;
                 }
             };
-
-            // Find a unique match. Fail closed on multiple matches —
-            // matchers are designed to be unique per request, so >1 match
-            // means we'd be guessing; better to surface the original
-            // publish error.
-            let mut found: Option<&Post> = None;
-            for post in &posts.data {
-                if matches(post) {
-                    if found.is_some() {
-                        return None; // ambiguous
-                    }
-                    found = Some(post);
-                }
-            }
-            if let Some(post) = found {
-                return Some(post.clone());
-            }
-            // Zero matches yet — fall through to next poll.
-        }
-
-        None
-    }
-
-    /// Polls the container's status endpoint until it reports PUBLISHED, a
-    /// terminal failure state is observed, or the poll budget is exhausted.
-    /// Returns `true` only when PUBLISHED is observed.
-    async fn wait_for_container_published(&self, container_id: &ContainerId) -> bool {
-        for attempt in 0..MAX_RECOVERY_STATUS_POLLS {
-            if attempt > 0 {
-                tokio::time::sleep(RECOVERY_POLL_INTERVAL).await;
-            }
-
-            let status = match self.get_container_status(container_id).await {
-                Ok(status) => status,
-                Err(err) => {
-                    tracing::debug!(error = %err, "Recovery: failed to fetch container status");
-                    return false;
-                }
-            };
-
-            match status.status.as_str() {
-                crate::constants::CONTAINER_STATUS_PUBLISHED => return true,
-                // Terminal — the publish really did fail. No point polling.
-                crate::constants::CONTAINER_STATUS_ERROR
-                | crate::constants::CONTAINER_STATUS_EXPIRED => return false,
-                // FINISHED or IN_PROGRESS — keep polling.
+            let mut matching = posts.into_iter().filter(|post| content.matches(post));
+            match (matching.next(), matching.next()) {
+                (Some(post), None) => return Some(post),
+                (Some(_), Some(_)) => return None,
                 _ => {}
             }
         }
-        false
+        None
+    }
+}
+
+impl ContainerContent<'_> {
+    fn is_reply(self) -> bool {
+        match self {
+            Self::Text(content) => content.reply_to_id.is_some(),
+            Self::Image(content) => content.reply_to_id.is_some(),
+            Self::Video(content) => content.reply_to_id.is_some(),
+            Self::Carousel(content) => content.reply_to_id.is_some(),
+        }
+    }
+
+    /// Whether `post` is what publishing this content produced.
+    fn matches(self, post: &Post) -> bool {
+        match self {
+            Self::Text(content) => text_matcher(content)(post),
+            Self::Image(content) => image_matcher(content)(post),
+            Self::Video(content) => video_matcher(content)(post),
+            Self::Carousel(content) => carousel_matcher(content)(post),
+        }
     }
 }
 
@@ -304,7 +311,7 @@ fn media_content_matches(
 /// Matcher for a text-only post. Text posts always have non-empty text
 /// (validated upstream), so text equality is itself a strong discriminator
 /// and the shared discriminator gates are trivially satisfied.
-pub(crate) fn text_matcher(content: &TextPostContent) -> impl Fn(&Post) -> bool {
+fn text_matcher(content: &TextPostContent) -> impl Fn(&Post) -> bool {
     let text = content.text.clone();
     let topic_tag = content.topic_tag.clone().unwrap_or_default();
     let reply_to = content.reply_to_id.clone();
@@ -335,7 +342,7 @@ pub(crate) fn text_matcher(content: &TextPostContent) -> impl Fn(&Post) -> bool 
 ///
 /// The image URL stored on the post is Meta's CDN URL, not ours, so we
 /// don't compare it.
-pub(crate) fn image_matcher(content: &ImagePostContent) -> impl Fn(&Post) -> bool {
+fn image_matcher(content: &ImagePostContent) -> impl Fn(&Post) -> bool {
     let text = content.text.clone().unwrap_or_default();
     let topic_tag = content.topic_tag.clone().unwrap_or_default();
     let reply_to = content.reply_to_id.clone();
@@ -351,7 +358,7 @@ pub(crate) fn image_matcher(content: &ImagePostContent) -> impl Fn(&Post) -> boo
 /// Matcher for a video post; mirrors [`image_matcher`]. After publish, Meta
 /// may report video posts as media_type `VIDEO` or `AUDIO` (for audio-only
 /// uploads). Accept either.
-pub(crate) fn video_matcher(content: &VideoPostContent) -> impl Fn(&Post) -> bool {
+fn video_matcher(content: &VideoPostContent) -> impl Fn(&Post) -> bool {
     let text = content.text.clone().unwrap_or_default();
     let topic_tag = content.topic_tag.clone().unwrap_or_default();
     let reply_to = content.reply_to_id.clone();
@@ -375,7 +382,7 @@ pub(crate) fn video_matcher(content: &VideoPostContent) -> impl Fn(&Post) -> boo
 /// children — these are different IDs. So matching by ID-set never works
 /// after publish. Instead match by content: text + topic_tag + reply/quote
 /// state + children count, with the same uniqueness rules as image posts.
-pub(crate) fn carousel_matcher(content: &CarouselPostContent) -> impl Fn(&Post) -> bool {
+fn carousel_matcher(content: &CarouselPostContent) -> impl Fn(&Post) -> bool {
     let text = content.text.clone().unwrap_or_default();
     let topic_tag = content.topic_tag.clone().unwrap_or_default();
     let reply_to = content.reply_to_id.clone();
@@ -429,19 +436,28 @@ mod tests {
     }
 
     #[test]
-    fn test_should_attempt_publish_recovery_code_10() {
-        let mut err = error::new_api_error(10, "GraphMethodException", "", "");
-        error::set_error_metadata(&mut err, false, 500, 0);
-        assert!(should_attempt_publish_recovery(&err));
-    }
-
-    #[test]
-    fn test_should_not_attempt_publish_recovery_other_codes() {
-        let err = error::new_api_error(1, "Internal error", "", "");
-        assert!(!should_attempt_publish_recovery(&err));
-
-        let auth = error::new_authentication_error(190, "Invalid token", "");
-        assert!(!should_attempt_publish_recovery(&auth));
+    fn test_may_be_live() {
+        let with_status = |mut err: Error, status| {
+            error::set_error_metadata(&mut err, false, status, 0);
+            err
+        };
+        for live in [
+            with_status(error::new_api_error(10, "no permission", "", ""), 500),
+            with_status(error::new_validation_error(10, "x", "", ""), 400),
+            with_status(error::new_api_error(1, "down", "", ""), 503),
+            error::new_api_error(200, "no ID", "", ""),
+            error::new_network_error(0, "timeout", "", true),
+            Error::ResponseTooLarge { limit: 1 },
+        ] {
+            assert!(may_be_live(&live), "{live}");
+        }
+        for refused in [
+            with_status(error::new_validation_error(100, "x", "", ""), 400),
+            with_status(error::new_authentication_error(190, "x", ""), 500),
+            with_status(error::new_rate_limit_error(4, "x", "", Duration::ZERO), 403),
+        ] {
+            assert!(!may_be_live(&refused), "{refused}");
+        }
     }
 
     #[test]

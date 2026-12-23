@@ -161,6 +161,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => fail(&e),
     }
 
+    // trending topics
+    print_test("get_trending_topics");
+    match client.get_trending_topics("US").await {
+        Ok(resp) => {
+            pass(&format!("{} topics", resp.trends.len()));
+            if let Some(first) = resp.trends.first() {
+                run(
+                    "get_trending_topic_posts",
+                    client
+                        .get_trending_topic_posts(&first.trend_id, None)
+                        .await
+                        .map(|r| format!("{} posts", r.data.len())),
+                );
+            }
+        }
+        Err(e) => fail(&e),
+    }
+
+    // embed code
+    run(
+        "get_oembed",
+        client
+            .get_oembed("https://www.threads.com/@threads", None)
+            .await
+            .map(|r| format!("{} bytes of HTML", r.html.len())),
+    );
+
     // rate limit local ops
     run(
         "rate_limit_status",
@@ -195,20 +222,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let content = TextPostContent {
         text: format!("Rust integration test post {ts}"),
         reply_control: Some(ReplyControl::Everyone),
-        auto_publish_text: false,
-        link_attachment: None,
-        poll_attachment: None,
-        reply_to_id: None,
-        topic_tag: None,
-        allowlisted_country_codes: None,
-        location_id: None,
-        quoted_post_id: None,
-        text_entities: None,
-        text_attachment: None,
-        gif_attachment: None,
-        is_ghost_post: false,
-        enable_reply_approvals: false,
-        is_made_with_ai: false,
+        ..Default::default()
     };
     match client.create_text_post(&content).await {
         Ok(post) => {
@@ -228,20 +242,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             offset: 15,
             length: 11,
         }]),
-        auto_publish_text: false,
-        link_attachment: None,
-        poll_attachment: None,
-        reply_control: None,
-        reply_to_id: None,
-        topic_tag: None,
-        allowlisted_country_codes: None,
-        location_id: None,
-        quoted_post_id: None,
-        text_attachment: None,
-        gif_attachment: None,
-        is_ghost_post: false,
-        enable_reply_approvals: false,
-        is_made_with_ai: false,
+        ..Default::default()
     };
     match client.create_text_post(&content).await {
         Ok(post) => {
@@ -259,16 +260,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         image_url: "https://picsur.threadsutil.cc/i/21d9256b-52f4-48c4-8093-3be5022c111a.jpg"
             .into(),
         alt_text: Some("Integration test image".into()),
-        reply_control: None,
-        reply_to_id: None,
-        topic_tag: None,
-        allowlisted_country_codes: None,
-        location_id: None,
-        quoted_post_id: None,
-        text_entities: None,
-        is_spoiler_media: false,
-        enable_reply_approvals: false,
-        is_made_with_ai: false,
+        ..Default::default()
     };
     match client.create_image_post(&content).await {
         Ok(post) => {
@@ -287,15 +279,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into(),
         alt_text: Some("Spoiler image".into()),
         is_spoiler_media: true,
-        reply_control: None,
-        reply_to_id: None,
-        topic_tag: None,
-        allowlisted_country_codes: None,
-        location_id: None,
-        quoted_post_id: None,
-        text_entities: None,
-        enable_reply_approvals: false,
-        is_made_with_ai: false,
+        ..Default::default()
     };
     match client.create_image_post(&content).await {
         Ok(post) => {
@@ -311,21 +295,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // First create a post to quote
     let original = TextPostContent {
         text: format!("Original post to quote {}", now_str()),
-        auto_publish_text: false,
-        link_attachment: None,
-        poll_attachment: None,
-        reply_control: None,
-        reply_to_id: None,
-        topic_tag: None,
-        allowlisted_country_codes: None,
-        location_id: None,
-        quoted_post_id: None,
-        text_entities: None,
-        text_attachment: None,
-        gif_attachment: None,
-        is_ghost_post: false,
-        enable_reply_approvals: false,
-        is_made_with_ai: false,
+        ..Default::default()
     };
     match client.create_text_post(&original).await {
         Ok(orig_post) => {
@@ -366,22 +336,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
     match (c1, c2) {
         (Ok(cid1), Ok(cid2)) => {
-            // Poll until both containers are ready
-            wait_container_ready(&client, &cid1).await;
-            wait_container_ready(&client, &cid2).await;
             let content = CarouselPostContent {
                 text: Some(format!("Rust carousel test {}", now_str())),
                 children: vec![cid1, cid2],
-                reply_control: None,
-                reply_to_id: None,
-                topic_tag: None,
-                allowlisted_country_codes: None,
-                location_id: None,
-                quoted_post_id: None,
-                text_entities: None,
-                is_spoiler_media: false,
-                enable_reply_approvals: false,
-                is_made_with_ai: false,
+                ..Default::default()
             };
             match client.create_carousel_post(&content).await {
                 Ok(post) => {
@@ -399,21 +357,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_test("create + delete repost");
     let original = TextPostContent {
         text: format!("Post to repost {}", now_str()),
-        auto_publish_text: false,
-        link_attachment: None,
-        poll_attachment: None,
-        reply_control: None,
-        reply_to_id: None,
-        topic_tag: None,
-        allowlisted_country_codes: None,
-        location_id: None,
-        quoted_post_id: None,
-        text_entities: None,
-        text_attachment: None,
-        gif_attachment: None,
-        is_ghost_post: false,
-        enable_reply_approvals: false,
-        is_made_with_ai: false,
+        ..Default::default()
     };
     match client.create_text_post(&original).await {
         Ok(orig_post) => {
@@ -439,21 +383,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_test("reply_to_post + delete");
     let original = TextPostContent {
         text: format!("Post to reply to {}", now_str()),
-        auto_publish_text: false,
-        link_attachment: None,
-        poll_attachment: None,
-        reply_control: None,
-        reply_to_id: None,
-        topic_tag: None,
-        allowlisted_country_codes: None,
-        location_id: None,
-        quoted_post_id: None,
-        text_entities: None,
-        text_attachment: None,
-        gif_attachment: None,
-        is_ghost_post: false,
-        enable_reply_approvals: false,
-        is_made_with_ai: false,
+        ..Default::default()
     };
     match client.create_text_post(&original).await {
         Ok(orig_post) => {
@@ -485,20 +415,6 @@ fn now_str() -> String {
 
 async fn sleep(secs: u64) {
     tokio::time::sleep(Duration::from_secs(secs)).await;
-}
-
-async fn wait_container_ready(client: &Client, cid: &ContainerId) {
-    for _ in 0..30 {
-        match client.get_container_status(cid).await {
-            Ok(status) if status.status == "FINISHED" || status.status == "PUBLISHED" => return,
-            Ok(status) if status.status == "ERROR" || status.status == "EXPIRED" => {
-                println!("    container {cid} failed: {}", status.status);
-                return;
-            }
-            _ => sleep(1).await,
-        }
-    }
-    println!("    container {cid} did not finish in time");
 }
 
 async fn cleanup(client: &Client, post_id: &PostId) {

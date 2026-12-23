@@ -8,7 +8,8 @@ use super::ids::UserId;
 pub struct User {
     /// User ID.
     pub id: UserId,
-    /// Username.
+    /// Username. Empty if the request does not name it.
+    #[serde(default)]
     pub username: String,
     /// Display name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -19,13 +20,13 @@ pub struct User {
     /// Biography.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads_biography: Option<String>,
-    /// Website URL.
+    /// Never set: the API has no such field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub website: Option<String>,
-    /// Followers count.
+    /// Never set: use [`AccountInsightMetric::FollowersCount`](crate::types::AccountInsightMetric::FollowersCount).
     #[serde(default)]
     pub followers_count: i64,
-    /// Total media count.
+    /// Never set: the API has no such field.
     #[serde(default)]
     pub media_count: i64,
     /// Whether the user is verified.
@@ -59,19 +60,19 @@ pub struct PublicUser {
     /// Follower count.
     #[serde(default)]
     pub follower_count: i64,
-    /// Total likes count.
+    /// Likes in the past 7 days.
     #[serde(default)]
     pub likes_count: i64,
-    /// Total quotes count.
+    /// Quotes in the past 7 days.
     #[serde(default)]
     pub quotes_count: i64,
-    /// Total replies count.
+    /// Replies in the past 7 days.
     #[serde(default)]
     pub replies_count: i64,
-    /// Total reposts count.
+    /// Reposts in the past 7 days.
     #[serde(default)]
     pub reposts_count: i64,
-    /// Total views count.
+    /// Views in the past 7 days.
     #[serde(default)]
     pub views_count: i64,
 }

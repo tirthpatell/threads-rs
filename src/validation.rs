@@ -15,8 +15,7 @@ use crate::types::{
 };
 
 /// Regex matching HTTP(S) URLs.
-static URL_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"https?://[^\s)<>\]\}]+").unwrap());
+static URL_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://[^\s]+").unwrap());
 
 /// Validate that an optional limit does not exceed `MAX_POSTS_PER_REQUEST`.
 ///
@@ -37,9 +36,8 @@ pub fn validate_limit(limit: Option<usize>) -> crate::Result<()> {
 
 /// Validate that `text` does not exceed `MAX_TEXT_LENGTH` characters.
 ///
-/// Per the API docs, non-ASCII characters (emojis, CJK, accented Latin, etc.)
-/// are counted by their UTF-8 byte length rather than as single characters.
-/// ASCII characters count as 1 each.
+/// Per the API docs, an emoji counts as its UTF-8 bytes. Every other character,
+/// such as CJK or accented Latin, counts as one.
 pub fn validate_text_length(text: &str, field_name: &str) -> crate::Result<()> {
     let count = text_length_with_emoji_bytes(text);
     if count > MAX_TEXT_LENGTH {
@@ -55,18 +53,13 @@ pub fn validate_text_length(text: &str, field_name: &str) -> crate::Result<()> {
     Ok(())
 }
 
-/// Count text length where non-ASCII characters are counted by their UTF-8
-/// byte length and ASCII characters count as 1.
+/// Count text length where an emoji counts as its UTF-8 bytes. Only the emoji
+/// blocks are recognized, so the API can still refuse a text close to the limit.
 fn text_length_with_emoji_bytes(text: &str) -> usize {
     text.chars()
-        .map(|c| {
-            if c.len_utf8() > 1 {
-                // Non-ASCII characters (emojis, CJK, accented Latin, etc.)
-                // count as their UTF-8 byte length
-                c.len_utf8()
-            } else {
-                1
-            }
+        .map(|c| match c {
+            '\u{1F000}'..='\u{1FAFF}' => c.len_utf8(),
+            _ => 1,
         })
         .sum()
 }
@@ -74,14 +67,23 @@ fn text_length_with_emoji_bytes(text: &str) -> usize {
 /// Validate that the combined unique link count from `text` and
 /// `link_attachment_url` does not exceed `MAX_LINKS`.
 pub fn validate_link_count(text: &str, link_attachment_url: &str) -> crate::Result<()> {
-    let mut unique: HashSet<&str> = HashSet::new();
+    // Punctuation after a URL in a text belongs to the sentence. The attached
+    // link loses it too, so that a URL that ends in some still equals itself.
+    let trim = |url: &'_ str| -> String {
+        let url = url.trim();
+        url.trim_end_matches([
+            '.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '\'', '"', '/',
+        ])
+        .to_owned()
+    };
+    let mut unique: HashSet<String> = HashSet::new();
 
     for m in URL_REGEX.find_iter(text) {
-        unique.insert(m.as_str());
+        unique.insert(trim(m.as_str()));
     }
 
     if !link_attachment_url.is_empty() {
-        unique.insert(link_attachment_url);
+        unique.insert(trim(link_attachment_url));
     }
 
     if unique.len() > MAX_LINKS {
@@ -151,7 +153,7 @@ pub fn validate_text_entities(
     }
 
     for (i, entity) in entities.iter().enumerate() {
-        if entity.entity_type != "SPOILER" {
+        if !entity.entity_type.eq_ignore_ascii_case("SPOILER") {
             return Err(new_validation_error(
                 400,
                 &format!(
@@ -628,6 +630,19 @@ mod tests {
     fn link_count_deduplicates() {
         let text = "https://a.com https://a.com https://a.com";
         assert!(validate_link_count(text, "https://a.com").is_ok());
+    }
+
+    #[test]
+    fn link_count_ignores_punctuation() {
+        let text = "https://a.com https://a.com, https://a.com. https://a.com! (https://a.com) https://a.com? https://a.com/;";
+        assert!(validate_link_count(text, "").is_ok());
+
+        let wiki = "https://en.wikipedia.org/wiki/Go_(programming_language)";
+        let text = format!("https://a.com https://b.com https://c.com https://d.com {wiki}");
+        assert!(validate_link_count(&text, wiki).is_ok());
+        let middle = "https://example.com/Rust_(language)_x";
+        let text = format!("https://a.com https://b.com https://c.com https://d.com {middle}");
+        assert!(validate_link_count(&text, middle).is_ok());
     }
 
     // --- validate_text_attachment ---
@@ -1144,6 +1159,12 @@ mod tests {
     fn text_length_emoji_counts_as_bytes() {
         // Single emoji \u{1F600} is 4 UTF-8 bytes
         assert_eq!(text_length_with_emoji_bytes("\u{1F600}"), 4);
+    }
+
+    #[test]
+    fn text_length_other_scripts_count_once() {
+        assert_eq!(text_length_with_emoji_bytes("héllo 漢字 𠮷"), 10);
+        assert!(validate_text_length(&"字".repeat(MAX_TEXT_LENGTH), "text").is_ok());
     }
 
     #[test]

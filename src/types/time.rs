@@ -30,27 +30,36 @@ impl Serialize for ThreadsTime {
 
 impl<'de> Deserialize<'de> for ThreadsTime {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-
-        // Threads API format: "2006-01-02T15:04:05+0000"
-        if let Ok(dt) = DateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S%z") {
-            return Ok(ThreadsTime(dt.with_timezone(&Utc)));
-        }
-
-        // ISO 8601 UTC: "2006-01-02T15:04:05Z"
-        if let Ok(dt) = s.parse::<DateTime<Utc>>() {
-            return Ok(ThreadsTime(dt));
-        }
-
-        // RFC 3339
-        if let Ok(dt) = DateTime::parse_from_rfc3339(&s) {
-            return Ok(ThreadsTime(dt.with_timezone(&Utc)));
-        }
-
-        Err(serde::de::Error::custom(format!(
-            "unable to parse timestamp: {s}"
-        )))
+        parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
+}
+
+/// Read a timestamp that can be missing, which includes an empty string.
+pub(crate) fn optional_time<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ThreadsTime>, D::Error> {
+    let s = Option::<String>::deserialize(deserializer)?;
+    let time = s.filter(|s| !s.is_empty()).map(|s| parse(&s));
+    time.transpose().map_err(serde::de::Error::custom)
+}
+
+fn parse(s: &str) -> Result<ThreadsTime, String> {
+    // Threads API format: "2006-01-02T15:04:05+0000"
+    if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%z") {
+        return Ok(ThreadsTime(dt.with_timezone(&Utc)));
+    }
+
+    // ISO 8601 UTC: "2006-01-02T15:04:05Z"
+    if let Ok(dt) = s.parse::<DateTime<Utc>>() {
+        return Ok(ThreadsTime(dt));
+    }
+
+    // RFC 3339
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(ThreadsTime(dt.with_timezone(&Utc)));
+    }
+
+    Err(format!("unable to parse timestamp: {s}"))
 }
 
 #[cfg(test)]

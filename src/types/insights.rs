@@ -143,7 +143,7 @@ pub struct PostInsightsOptions {
     /// Metrics to retrieve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<Vec<PostInsightMetric>>,
-    /// Time period granularity.
+    /// Not sent: the API has no such parameter for posts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period: Option<InsightPeriod>,
     /// Start of the time range.
@@ -184,6 +184,7 @@ pub struct Insight {
     /// Metric name.
     pub name: String,
     /// Time period of the metric.
+    #[serde(default)]
     pub period: String,
     /// Time-series values.
     #[serde(default)]
@@ -203,9 +204,6 @@ pub struct Insight {
     /// Per-link metric values (returned by the `clicks` account metric).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_total_values: Option<Vec<LinkTotalValue>>,
-    /// Follower demographics total value with breakdowns.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub demographic_total_value: Option<DemographicTotalValue>,
 }
 
 /// A metric value with optional timestamp.
@@ -221,11 +219,16 @@ pub struct Value {
 /// An aggregated metric value.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TotalValue {
-    /// The aggregated value.
+    /// The aggregated value. Zero for `follower_demographics`.
+    #[serde(default)]
     pub value: i64,
     /// Link URL associated with this metric value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_url: Option<String>,
+    /// The `follower_demographics` metric, split by country, city, age or
+    /// gender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakdowns: Option<Vec<DemographicBreakdown>>,
 }
 
 /// A per-link metric value returned by the `clicks` account insight metric.
@@ -240,7 +243,7 @@ pub struct LinkTotalValue {
 /// A single demographic result entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DemographicResult {
-    /// Values keyed by dimension (e.g. `{"country": "US"}`).
+    /// Values such as `US`, in the order of `dimension_keys`.
     #[serde(default)]
     pub dimension_values: Vec<String>,
     /// The metric value for this demographic slice.
@@ -254,13 +257,6 @@ pub struct DemographicBreakdown {
     pub dimension_keys: Vec<String>,
     /// Results for each dimension value.
     pub results: Vec<DemographicResult>,
-}
-
-/// Follower demographics total value with breakdowns.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DemographicTotalValue {
-    /// Breakdown data for the demographic metric.
-    pub breakdowns: Vec<DemographicBreakdown>,
 }
 
 #[cfg(test)]
@@ -378,23 +374,23 @@ mod tests {
         let json = r#"{
             "name": "follower_demographics",
             "period": "lifetime",
-            "demographic_total_value": {
+            "total_value": {
                 "breakdowns": [{
                     "dimension_keys": ["country"],
                     "results": [
-                        {"dimension_values": ["US"], "value": 100.0},
-                        {"dimension_values": ["GB"], "value": 50.0}
+                        {"dimension_values": ["US"], "value": 100},
+                        {"dimension_values": ["GB"], "value": 50}
                     ]
                 }]
             }
         }"#;
         let insight: Insight = serde_json::from_str(json).unwrap();
         assert_eq!(insight.name, "follower_demographics");
-        let demo = insight.demographic_total_value.unwrap();
-        assert_eq!(demo.breakdowns.len(), 1);
-        assert_eq!(demo.breakdowns[0].dimension_keys, vec!["country"]);
-        assert_eq!(demo.breakdowns[0].results.len(), 2);
-        assert_eq!(demo.breakdowns[0].results[0].dimension_values, vec!["US"]);
-        assert_eq!(demo.breakdowns[0].results[0].value, 100.0);
+        let breakdowns = insight.total_value.unwrap().breakdowns.unwrap();
+        assert_eq!(breakdowns.len(), 1);
+        assert_eq!(breakdowns[0].dimension_keys, vec!["country"]);
+        assert_eq!(breakdowns[0].results.len(), 2);
+        assert_eq!(breakdowns[0].results[0].dimension_values, vec!["US"]);
+        assert_eq!(breakdowns[0].results[0].value, 100.0);
     }
 }

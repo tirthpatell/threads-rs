@@ -6,8 +6,9 @@ use chrono::{DateTime, Utc};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, USER_AGENT};
 use serde::de::DeserializeOwned;
 
-use crate::constants::{BASE_API_URL, VERSION};
-use crate::error::{self, Error};
+use crate::client::Config;
+use crate::constants::{BASE_API_URL, DEFAULT_MAX_RESPONSE_BODY_SIZE, VERSION};
+use crate::error::{self, Error, UserMessage};
 use crate::rate_limit::{RateLimitInfo, RateLimiter};
 
 /// Body for HTTP requests.
@@ -94,7 +95,7 @@ impl Response {
     }
 }
 
-/// Retry configuration for HTTP requests.
+/// Retry configuration for HTTP requests. `max_retries: 0` turns retries off.
 #[derive(Debug, Clone)]
 pub struct RetryConfig {
     /// Maximum number of retry attempts.
@@ -118,6 +119,21 @@ impl Default for RetryConfig {
     }
 }
 
+/// Which failed requests are sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Retry {
+    /// Every failure that a retry can fix.
+    Safe,
+    /// The same, but the refusal of a later attempt does not hide that an
+    /// earlier one may have worked: the error is then that of the earlier one.
+    Publish,
+    /// Only one the API refused for a rate limit. For requests that would act
+    /// twice if they were sent twice.
+    IfRefused,
+    /// None.
+    Never,
+}
+
 /// Returns `true` if `code` is a well-known Meta/Threads top-level auth error
 /// that should always map to an authentication error, regardless of HTTP
 /// status. Meta returns 5xx for these on some endpoints (e.g. `/debug_token`
@@ -127,6 +143,19 @@ fn is_auth_error_code(code: u16) -> bool {
         code,
         190 // Invalid/revoked/expired access token (subcodes 463, 467)
         | 102 // Session invalidated / login required
+    )
+}
+
+/// Returns `true` if `code` is one of Meta's throttling codes, which the API
+/// sends with other statuses than 429 too. See
+/// <https://developers.facebook.com/docs/graph-api/overview/rate-limiting>.
+fn is_rate_limit_error_code(code: u16) -> bool {
+    matches!(
+        code,
+        4 // App request limit reached
+        | 17 // User request limit reached
+        | 32 // User or app limit of the Pages API reached
+        | 613 // Custom rate limit reached
     )
 }
 
@@ -156,6 +185,62 @@ fn is_non_retryable_permanent_error_code(code: u16) -> bool {
     )
 }
 
+/// Returns `true` if sending the request again can fix `err`.
+fn is_retryable_error(err: &Error) -> bool {
+    match err {
+        // A throttling code under another status than 429 is a used up quota,
+        // which a retry seconds later only adds to.
+        Error::RateLimit {
+            http_status_code,
+            is_transient,
+            ..
+        } => matches!(http_status_code, 0 | 429) || *is_transient,
+        Error::Validation {
+            code,
+            is_transient,
+            http_status_code,
+            ..
+        }
+        | Error::Api {
+            code,
+            is_transient,
+            http_status_code,
+            ..
+        } => {
+            // Meta returns 5xx for some permanent codes, e.g. code 10 from
+            // /threads_publish; retrying those burns quota.
+            !is_non_retryable_permanent_error_code(*code)
+                && (*is_transient || (500..600).contains(http_status_code))
+        }
+        Error::Network { .. } => err.is_retryable(),
+        // An invalid token stays invalid, whatever the HTTP status says.
+        _ => false,
+    }
+}
+
+/// Read a `Retry-After` header, which holds seconds or a date.
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get("retry-after")?.to_str().ok()?;
+    let wait = match value.parse() {
+        Ok(seconds) => Duration::from_secs(seconds),
+        Err(_) => {
+            let at = DateTime::parse_from_rfc2822(value).ok()?;
+            (at.with_timezone(&Utc) - Utc::now()).to_std().ok()?
+        }
+    };
+    (!wait.is_zero()).then_some(wait)
+}
+
+/// The first 500 bytes of `body`, cut at a character.
+fn truncate_details(body: &[u8]) -> String {
+    let details = String::from_utf8_lossy(body);
+    if details.len() <= 500 {
+        return details.into_owned();
+    }
+    let end = (0..=500).rev().find(|&i| details.is_char_boundary(i));
+    format!("{}...", &details[..end.unwrap_or(0)])
+}
+
 /// HTTP client with retry logic, rate limiting, and error handling.
 pub struct HttpClient {
     client: reqwest::Client,
@@ -163,6 +248,7 @@ pub struct HttpClient {
     rate_limiter: Option<Arc<RateLimiter>>,
     base_url: String,
     user_agent: String,
+    max_response_body_size: usize,
 }
 
 impl HttpClient {
@@ -174,19 +260,38 @@ impl HttpClient {
         base_url: Option<&str>,
         user_agent: Option<&str>,
     ) -> crate::Result<Self> {
-        let ua = user_agent
-            .map(|s| s.to_owned())
-            .unwrap_or_else(|| format!("threads-rs/{}", VERSION));
-
-        let client = reqwest::Client::builder().timeout(timeout).build()?;
-
         Ok(Self {
-            client,
+            client: reqwest::Client::builder().timeout(timeout).build()?,
             retry_config,
             rate_limiter,
-            base_url: base_url.unwrap_or(BASE_API_URL).to_owned(),
-            user_agent: ua,
+            base_url: base_url
+                .unwrap_or(BASE_API_URL)
+                .trim_end_matches('/')
+                .to_owned(),
+            user_agent: user_agent
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("threads-rs/{VERSION}")),
+            max_response_body_size: DEFAULT_MAX_RESPONSE_BODY_SIZE,
         })
+    }
+
+    /// Create the HTTP client a [`Config`] describes.
+    pub(crate) fn from_config(
+        config: &Config,
+        rate_limiter: Arc<RateLimiter>,
+    ) -> crate::Result<Self> {
+        let mut http = Self::new(
+            config.http_timeout,
+            config.retry_config.clone(),
+            Some(rate_limiter),
+            Some(&config.base_url),
+            Some(&config.user_agent),
+        )?;
+        if let Some(ref client) = config.http_client {
+            http.client = client.clone();
+        }
+        http.max_response_body_size = config.max_response_body_size;
+        Ok(http)
     }
 
     /// Execute an HTTP request with retry logic and rate-limit awareness.
@@ -195,51 +300,74 @@ impl HttpClient {
         opts: &RequestOptions,
         access_token: &str,
     ) -> crate::Result<Response> {
-        let mut last_err: Option<Error> = None;
+        self.send(opts, access_token, Retry::Safe).await
+    }
+
+    /// Execute an HTTP request, sending it again as far as `retry` allows.
+    pub(crate) async fn send(
+        &self,
+        opts: &RequestOptions,
+        access_token: &str,
+        retry: Retry,
+    ) -> crate::Result<Response> {
+        if let Some(ref rl) = self.rate_limiter {
+            if rl.should_wait().await {
+                rl.wait().await?;
+            }
+        }
+
+        let max_retries = match retry {
+            Retry::Never => 0,
+            _ => self.retry_config.max_retries,
+        };
+        let max_delay = self.retry_config.max_delay;
         let mut delay = self.retry_config.initial_delay;
+        let mut attempt = 0;
+        let mut open_attempt = None;
 
-        for attempt in 0..=self.retry_config.max_retries {
-            // Check rate limiter before each attempt
-            if let Some(ref rl) = self.rate_limiter {
-                if rl.should_wait().await {
-                    rl.wait().await?;
-                }
-            }
-
-            if attempt > 0 {
-                tokio::time::sleep(delay).await;
-                delay =
-                    Duration::from_secs_f64(delay.as_secs_f64() * self.retry_config.backoff_factor);
-                if delay > self.retry_config.max_delay {
-                    delay = self.retry_config.max_delay;
-                }
-            }
-
-            match self.execute_request(opts, access_token).await {
+        loop {
+            let err = match self.execute_request(opts, access_token).await {
                 Ok(resp) => {
                     if let (Some(rl), Some(info)) = (&self.rate_limiter, &resp.rate_limit) {
                         rl.update_from_headers(info).await;
                     }
                     return Ok(resp);
                 }
-                Err(err) => {
-                    if !self.is_retryable_error(&err) {
-                        return Err(err);
-                    }
-                    tracing::warn!(
-                        attempt = attempt + 1,
-                        max = self.retry_config.max_retries + 1,
-                        error = %err,
-                        "Retrying HTTP request"
-                    );
-                    last_err = Some(err);
-                }
-            }
-        }
+                Err(err) => err,
+            };
 
-        Err(last_err.unwrap_or_else(|| {
-            error::new_network_error(0, "Request failed after retries", "", false)
-        }))
+            if retry == Retry::IfRefused && !err.is_rate_limit() {
+                return Err(error::not_temporary(err));
+            }
+
+            let retry_after = match err {
+                Error::RateLimit { retry_after, .. } => retry_after,
+                _ => Duration::ZERO,
+            };
+            // A retry before the API's own deadline would only be refused again
+            if attempt == max_retries || !is_retryable_error(&err) || retry_after > max_delay {
+                return Err(match open_attempt {
+                    Some(earlier) if !error::may_have_worked(&err) => earlier,
+                    _ => err,
+                });
+            }
+
+            attempt += 1;
+            tracing::warn!(
+                attempt,
+                max = max_retries + 1,
+                error = %err,
+                "Retrying HTTP request"
+            );
+            if retry == Retry::Publish && error::may_have_worked(&err) {
+                open_attempt = Some(err);
+            }
+            tokio::time::sleep(delay.max(retry_after)).await;
+            delay =
+                Duration::try_from_secs_f64(delay.as_secs_f64() * self.retry_config.backoff_factor)
+                    .unwrap_or(max_delay)
+                    .min(max_delay);
+        }
     }
 
     /// Execute a single HTTP request.
@@ -300,23 +428,11 @@ impl HttpClient {
             .unwrap_or("")
             .to_owned();
         let rate_limit = Self::parse_rate_limit_headers(http_resp.headers());
-
-        let body = http_resp
-            .bytes()
-            .await
-            .map_err(|e| {
-                error::new_network_error(
-                    0,
-                    "Failed to read response body",
-                    &e.without_url().to_string(),
-                    false,
-                )
-            })?
-            .to_vec();
+        let retry_after = parse_retry_after(http_resp.headers());
 
         let resp = Response {
             status_code: status,
-            body,
+            body: self.read_body(http_resp).await?,
             request_id,
             rate_limit,
             duration: start.elapsed(),
@@ -330,10 +446,37 @@ impl HttpClient {
         );
 
         if status >= 400 {
-            return Err(self.create_error_from_response(&resp).await);
+            return Err(self.create_error_from_response(&resp, retry_after).await);
         }
 
         Ok(resp)
+    }
+
+    /// Read the response body, up to the configured limit.
+    async fn read_body(&self, mut http_resp: reqwest::Response) -> crate::Result<Vec<u8>> {
+        let limit = self.max_response_body_size;
+        let mut body = Vec::new();
+        loop {
+            match http_resp.chunk().await {
+                Ok(Some(chunk)) if body.len() + chunk.len() > limit => {
+                    return Err(Error::ResponseTooLarge { limit });
+                }
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                Ok(None) => return Ok(body),
+                // The server got the request and may have acted on it, so this
+                // is never temporary.
+                Err(e) => {
+                    let e = e.without_url();
+                    return Err(error::new_network_error_with_cause(
+                        0,
+                        "Failed to read response body",
+                        &e.to_string(),
+                        false,
+                        Some(e),
+                    ));
+                }
+            }
+        }
     }
 
     /// Convenience: GET request.
@@ -409,18 +552,8 @@ impl HttpClient {
             .and_then(|v| v.parse::<i64>().ok())
             .and_then(|ts| DateTime::from_timestamp(ts, 0));
 
-        let retry_after = headers
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(Duration::from_secs);
-
-        // Only return info if at least one rate limit header was present
-        if limit_header.is_none()
-            && remaining_header.is_none()
-            && reset_header.is_none()
-            && retry_after.is_none()
-        {
+        // A Retry-After on its own is about one request, not about the limit
+        if limit_header.is_none() && remaining_header.is_none() && reset_header.is_none() {
             return None;
         }
 
@@ -428,145 +561,91 @@ impl HttpClient {
             limit: limit_header.unwrap_or(0),
             remaining: remaining_header.unwrap_or(0),
             reset: reset_header.unwrap_or(DateTime::UNIX_EPOCH),
-            retry_after,
+            retry_after: parse_retry_after(headers),
         })
     }
 
-    /// Create a typed error from an API error response.
-    async fn create_error_from_response(&self, resp: &Response) -> Error {
-        #[derive(serde::Deserialize, Default)]
-        struct ApiErrorResponse {
-            #[serde(default)]
-            error: ApiErrorBody,
-        }
-
-        // code and error_subcode are deserialized as u64: Meta subcodes
-        // routinely exceed u16 (e.g. 2207026), and an out-of-range integer
-        // would fail the WHOLE body parse under narrower types — silently
-        // dropping the code/message and defeating auth/permanent-error
-        // classification. Values that don't fit our u16 error fields are
-        // clamped on conversion below instead.
-        #[derive(serde::Deserialize, Default)]
-        struct ApiErrorBody {
-            #[serde(default)]
-            message: String,
-            #[serde(default)]
-            code: u64,
-            #[serde(default)]
-            is_transient: bool,
-            #[serde(default)]
-            error_subcode: u64,
-        }
-
-        let mut message = format!("HTTP {}", resp.status_code);
-        let mut error_code = resp.status_code;
-        let mut is_transient = false;
-        let mut error_subcode: u16 = 0;
-
-        if !resp.body.is_empty() {
-            if let Ok(api_err) = serde_json::from_slice::<ApiErrorResponse>(&resp.body) {
-                // Apply code/transient/subcode independently of the message:
-                // Meta can return a code with an empty message, and gating
-                // classification on the message would misroute e.g. code 190
-                // into the retryable-5xx path.
-                if !api_err.error.message.is_empty() {
-                    message = api_err.error.message;
-                }
-                is_transient = api_err.error.is_transient;
-                error_subcode = u16::try_from(api_err.error.error_subcode).unwrap_or(0);
-                if api_err.error.code != 0 {
-                    // A code too large for our u16 error fields falls back to
-                    // the HTTP status; the classification codes we act on
-                    // (190, 102, 10) always fit.
-                    if let Ok(code) = u16::try_from(api_err.error.code) {
-                        error_code = code;
-                    }
-                }
-            }
-        }
-
-        let details = String::from_utf8_lossy(&resp.body);
-        let details = if details.len() > 500 {
-            let end = details
-                .char_indices()
-                .map(|(i, c)| i + c.len_utf8())
-                .take_while(|&end| end <= 500)
-                .last()
-                .unwrap_or(details.len().min(500));
-            format!("{}...", &details[..end])
-        } else {
-            details.into_owned()
+    /// Create a typed error from an API error response. `retry_after` is the
+    /// `Retry-After` header.
+    async fn create_error_from_response(
+        &self,
+        resp: &Response,
+        retry_after: Option<Duration>,
+    ) -> Error {
+        // Read field by field: one of an unexpected type must not hide the
+        // others, as the code decides whether the request is retried.
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or_default();
+        let api_err = &body["error"];
+        let text = |value: &serde_json::Value| {
+            let text = value.as_str().filter(|text| !text.is_empty());
+            text.map(str::to_owned)
         };
+
+        let status = resp.status_code;
+        let message = text(&api_err["message"])
+            // The OAuth endpoints answer {"error_type", "code", "error_message"}
+            .or_else(|| text(&body["error_message"]))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        // A code too large for our field falls back to the HTTP status; the
+        // ones we act on always fit.
+        let code = api_err["code"]
+            .as_u64()
+            .and_then(|code| u16::try_from(code).ok())
+            .filter(|&code| code != 0)
+            .unwrap_or(status);
+        let subcode = api_err["error_subcode"]
+            .as_u64()
+            .and_then(|code| u32::try_from(code).ok())
+            .unwrap_or(0);
+        let details = truncate_details(&resp.body);
 
         // API-level auth codes take priority over HTTP status. Meta returns
         // 5xx for token failures on some endpoints (e.g. /debug_token returns
         // HTTP 500 for error 190), which would otherwise be misclassified as
         // a retryable 5xx.
-        if is_auth_error_code(error_code) {
-            let mut err = error::new_authentication_error(error_code, &message, &details);
-            error::set_error_metadata(&mut err, false, resp.status_code, error_subcode);
-            return err;
-        }
-
-        let mut err = match resp.status_code {
-            401 | 403 => error::new_authentication_error(error_code, &message, &details),
-            429 => {
-                let retry_after = resp
-                    .rate_limit
-                    .as_ref()
-                    .and_then(|rl| rl.retry_after)
-                    .filter(|d| !d.is_zero())
-                    .unwrap_or(Duration::from_secs(60));
-
-                if let Some(ref rl) = self.rate_limiter {
-                    let reset_time = resp
-                        .rate_limit
-                        .as_ref()
-                        .map(|rl| rl.reset)
-                        .filter(|t| *t > Utc::now())
-                        .unwrap_or_else(|| {
-                            Utc::now()
-                                + chrono::Duration::from_std(retry_after)
-                                    .unwrap_or(chrono::Duration::seconds(60))
-                        });
-                    rl.mark_rate_limited(reset_time).await;
-                }
-
-                error::new_rate_limit_error(error_code, &message, &details, retry_after)
+        let is_auth = is_auth_error_code(code);
+        let mut err = match status {
+            _ if is_auth => error::new_authentication_error(code, &message, &details),
+            _ if status == 429 || is_rate_limit_error_code(code) => {
+                let wait = self.note_rate_limit(resp).await.or(retry_after);
+                error::new_rate_limit_error(code, &message, &details, wait.unwrap_or_default())
             }
-            400 | 422 => error::new_validation_error(error_code, &message, &details, ""),
-            _ => error::new_api_error(error_code, &message, &details, &resp.request_id),
+            401 | 403 => error::new_authentication_error(code, &message, &details),
+            400 | 422 => error::new_validation_error(code, &message, &details, ""),
+            _ => error::new_api_error(code, &message, &details, &resp.request_id),
         };
 
-        error::set_error_metadata(&mut err, is_transient, resp.status_code, error_subcode);
+        let is_transient = !is_auth && api_err["is_transient"].as_bool().unwrap_or(false);
+        error::set_error_metadata(&mut err, is_transient, status, subcode);
+
+        let explanation = UserMessage {
+            title: text(&api_err["error_user_title"]).unwrap_or_default(),
+            message: text(&api_err["error_user_msg"]).unwrap_or_default(),
+        };
+        if explanation != UserMessage::default() {
+            error::set_user_message(&mut err, explanation);
+        }
 
         err
     }
 
-    /// Check if an error should trigger a retry.
-    fn is_retryable_error(&self, err: &Error) -> bool {
-        // Authentication errors are never retryable — the token is invalid
-        // and no amount of retrying will fix it. Guard this before the
-        // status-code check below: the HTTP status stored on the error (e.g.
-        // 500 from graph.threads.net) would otherwise re-enable retries via
-        // the 5xx branch.
-        if err.is_authentication() {
-            return false;
+    /// Tell the rate limiter about the limit in the headers of a refused
+    /// request, and return how long it lasts. Without such headers the refusal
+    /// is about this request only and must not hold back the others.
+    async fn note_rate_limit(&self, resp: &Response) -> Option<Duration> {
+        let info = resp.rate_limit.as_ref()?;
+        let until_reset = (info.reset - Utc::now()).to_std().ok();
+        let wait = info.retry_after.or(until_reset)?;
+        let reset = match until_reset {
+            Some(_) => Some(info.reset),
+            None => chrono::Duration::from_std(wait)
+                .ok()
+                .and_then(|wait| Utc::now().checked_add_signed(wait)),
+        };
+        if let (Some(rl), Some(reset)) = (&self.rate_limiter, reset) {
+            rl.mark_rate_limited(reset).await;
         }
-        if let Some(fields) = error::extract_base_fields(err) {
-            // Permanent error codes short-circuit both the transient flag
-            // and the 5xx branch below. Meta returns 5xx for some
-            // non-transient API codes (e.g. code 10 from /threads_publish);
-            // without this check we'd retry and burn quota.
-            if is_non_retryable_permanent_error_code(fields.code) {
-                return false;
-            }
-            // Retry 5xx server errors
-            if fields.http_status_code >= 500 && fields.http_status_code < 600 {
-                return true;
-            }
-        }
-        err.is_retryable()
+        Some(wait)
     }
 
     /// Wrap a reqwest error into our typed errors.
@@ -726,10 +805,10 @@ mod tests {
             500,
             r#"{"error":{"message":"Invalid OAuth access token","code":190}}"#,
         );
-        let err = client.create_error_from_response(&resp).await;
+        let err = client.create_error_from_response(&resp, None).await;
         assert!(err.is_authentication(), "code 190 must map to auth error");
         assert!(
-            !client.is_retryable_error(&err),
+            !is_retryable_error(&err),
             "auth errors must never be retried"
         );
     }
@@ -741,9 +820,9 @@ mod tests {
             500,
             r#"{"error":{"message":"Session invalidated","code":102}}"#,
         );
-        let err = client.create_error_from_response(&resp).await;
+        let err = client.create_error_from_response(&resp, None).await;
         assert!(err.is_authentication());
-        assert!(!client.is_retryable_error(&err));
+        assert!(!is_retryable_error(&err));
     }
 
     #[tokio::test]
@@ -753,10 +832,10 @@ mod tests {
             500,
             r#"{"error":{"message":"Application does not have permission for this action","code":10}}"#,
         );
-        let err = client.create_error_from_response(&resp).await;
+        let err = client.create_error_from_response(&resp, None).await;
         assert!(err.is_api());
         assert!(
-            !client.is_retryable_error(&err),
+            !is_retryable_error(&err),
             "code 10 is permanent — retrying burns publish quota"
         );
     }
@@ -768,16 +847,16 @@ mod tests {
             500,
             r#"{"error":{"message":"perm failure","code":10,"is_transient":true}}"#,
         );
-        let err = client.create_error_from_response(&resp).await;
-        assert!(!client.is_retryable_error(&err));
+        let err = client.create_error_from_response(&resp, None).await;
+        assert!(!is_retryable_error(&err));
     }
 
     #[tokio::test]
     async fn test_generic_500_still_retryable() {
         let client = test_client();
         let resp = error_response(500, r#"{"error":{"message":"Internal error","code":1}}"#);
-        let err = client.create_error_from_response(&resp).await;
-        assert!(client.is_retryable_error(&err));
+        let err = client.create_error_from_response(&resp, None).await;
+        assert!(is_retryable_error(&err));
     }
 
     #[tokio::test]
@@ -790,22 +869,26 @@ mod tests {
             500,
             r#"{"error":{"message":"Invalid OAuth access token","code":190,"error_subcode":2207026}}"#,
         );
-        let err = client.create_error_from_response(&resp).await;
+        let err = client.create_error_from_response(&resp, None).await;
         assert!(err.is_authentication());
-        assert!(!client.is_retryable_error(&err));
+        assert!(!is_retryable_error(&err));
         assert!(err.to_string().contains("Invalid OAuth access token"));
+        assert_eq!(
+            error::extract_base_fields(&err).unwrap().error_subcode,
+            2207026
+        );
     }
 
     #[tokio::test]
     async fn test_error_code_applied_even_with_empty_message() {
         let client = test_client();
         let resp = error_response(500, r#"{"error":{"code":190,"message":""}}"#);
-        let err = client.create_error_from_response(&resp).await;
+        let err = client.create_error_from_response(&resp, None).await;
         assert!(
             err.is_authentication(),
             "code 190 must classify as auth even without a message"
         );
-        assert!(!client.is_retryable_error(&err));
+        assert!(!is_retryable_error(&err));
     }
 
     #[test]

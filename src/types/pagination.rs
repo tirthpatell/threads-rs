@@ -59,6 +59,10 @@ pub struct PostsOptions {
     /// Unix timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<i64>,
+    /// Post fields to request. Default: the full set of the method. A field the
+    /// app lacks the permission for fails the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
 }
 
 /// Options for replies and conversation requests.
@@ -76,6 +80,9 @@ pub struct RepliesOptions {
     /// `true` for reverse chronological, `false` for chronological (default: `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverse: Option<bool>,
+    /// Reply fields to request. Default: `REPLY_FIELDS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
 }
 
 /// Options for retrieving pending replies.
@@ -96,4 +103,7 @@ pub struct PendingRepliesOptions {
     /// Filter by approval status: `Pending` or `Ignored`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_status: Option<ApprovalStatus>,
+    /// Reply fields to request. Default: `PENDING_REPLY_FIELDS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
 }

@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-
+use crate::api::request::{Params, set};
 use crate::client::Client;
 use crate::constants;
 use crate::error;
@@ -29,28 +28,12 @@ impl Client {
             ));
         }
 
-        let token = self.access_token().await;
-        let mut params = HashMap::new();
-        params.insert("fields".into(), constants::LOCATION_FIELDS.into());
-
-        if let Some(q) = query {
-            if !q.is_empty() {
-                params.insert("q".into(), q.to_owned());
-            }
-        }
-
-        if let Some(lat) = latitude {
-            params.insert("latitude".into(), lat.to_string());
-        }
-        if let Some(lng) = longitude {
-            params.insert("longitude".into(), lng.to_string());
-        }
-
-        let resp = self
-            .http_client
-            .get("/location_search", params, &token)
-            .await?;
-        resp.json()
+        let mut params =
+            Params::from([("fields".to_owned(), constants::LOCATION_FIELDS.to_owned())]);
+        set(&mut params, "q", query.filter(|query| !query.is_empty()));
+        set(&mut params, "latitude", latitude);
+        set(&mut params, "longitude", longitude);
+        self.get_json("/location_search", params).await
     }
 
     /// Get a location by ID.
@@ -64,12 +47,7 @@ impl Client {
             ));
         }
 
-        let token = self.access_token().await;
-        let mut params = HashMap::new();
-        params.insert("fields".into(), constants::LOCATION_FIELDS.into());
-
-        let path = format!("/{}", location_id);
-        let resp = self.http_client.get(&path, params, &token).await?;
-        resp.json()
+        let params = Params::from([("fields".to_owned(), constants::LOCATION_FIELDS.to_owned())]);
+        self.get_json(&format!("/{location_id}"), params).await
     }
 }

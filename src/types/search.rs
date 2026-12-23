@@ -32,4 +32,7 @@ pub struct SearchOptions {
     /// Cursor for next page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// Post fields to request. Default: `PUBLIC_POST_FIELDS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
 }

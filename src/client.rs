@@ -4,12 +4,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use tokio::sync::RwLock;
 
-use crate::constants::{BASE_API_URL, DEFAULT_HTTP_TIMEOUT, VERSION};
+use crate::constants::{
+    BASE_API_URL, DEFAULT_CONTAINER_POLL_INTERVAL, DEFAULT_CONTAINER_POLL_TIMEOUT,
+    DEFAULT_HTTP_TIMEOUT, DEFAULT_MAX_RESPONSE_BODY_SIZE, VERSION,
+};
 use crate::error;
 use crate::http::{HttpClient, RetryConfig};
 use crate::rate_limit::{RateLimitStatus, RateLimiter, RateLimiterConfig};
+use crate::token::{LONG_LIVED_LIFETIME, Tokens};
 
 // ---------------------------------------------------------------------------
 // Config
@@ -27,6 +30,7 @@ pub const VALID_SCOPES: &[&str] = &[
     "threads_delete",
     "threads_location_tagging",
     "threads_profile_discovery",
+    "threads_share_to_instagram",
 ];
 
 /// Configuration for the Threads API client.
@@ -40,16 +44,40 @@ pub struct Config {
     pub redirect_uri: String,
     /// OAuth scopes to request.
     pub scopes: Vec<String>,
-    /// HTTP request timeout.
+    /// HTTP request timeout. Does not apply to `http_client`.
     pub http_timeout: Duration,
+    /// HTTP client for every request, the token endpoints included, for example
+    /// to use a proxy. It is used as given, so set its own timeout. Default:
+    /// `None`, a client of the library's own.
+    pub http_client: Option<reqwest::Client>,
+    /// Largest response body accepted, in bytes. Default: 16 MiB.
+    pub max_response_body_size: usize,
     /// Retry configuration for failed requests.
     pub retry_config: RetryConfig,
-    /// Base URL for the Threads API.
+    /// Base URL for the Threads API. Plain `http://` is refused, except for a
+    /// loopback host or with `allow_insecure_base_url`.
     pub base_url: String,
+    /// Allow a plain `http://` base URL, which sends access tokens in
+    /// cleartext. Only for a gateway in a private network. Default: `false`.
+    pub allow_insecure_base_url: bool,
     /// User-Agent header value.
     pub user_agent: String,
-    /// Enable debug logging.
+    /// Has no effect in the library, which logs through `tracing`: set the level
+    /// in your subscriber.
     pub debug: bool,
+    /// How long the publishing methods wait between checks of a new container's
+    /// status, 100 milliseconds to 1 minute. Default: 1 second.
+    pub container_poll_interval: Duration,
+    /// How long the publishing methods wait for a container before they return
+    /// [`Error::ContainerTimeout`](crate::Error::ContainerTimeout). Default: 5
+    /// minutes.
+    pub container_poll_timeout: Duration,
+    /// Fetch a post after publishing it and return it in full, or
+    /// [`Error::PostFetch`](crate::Error::PostFetch) if only that failed.
+    /// Default: `false`, which returns a `Post` with nothing but the ID (and
+    /// `share_to_instagram_status`). Posts published with `auto_publish_text`
+    /// are always fetched.
+    pub fetch_published_post: bool,
 }
 
 impl Config {
@@ -76,10 +104,16 @@ impl Config {
                 "threads_profile_discovery".into(),
             ],
             http_timeout: DEFAULT_HTTP_TIMEOUT,
+            http_client: None,
+            max_response_body_size: DEFAULT_MAX_RESPONSE_BODY_SIZE,
             retry_config: RetryConfig::default(),
             base_url: BASE_API_URL.to_owned(),
+            allow_insecure_base_url: false,
             user_agent: format!("threads-rs/{}", VERSION),
             debug: false,
+            container_poll_interval: DEFAULT_CONTAINER_POLL_INTERVAL,
+            container_poll_timeout: DEFAULT_CONTAINER_POLL_TIMEOUT,
+            fetch_published_post: false,
         }
     }
 
@@ -161,6 +195,16 @@ impl Config {
         if self.http_timeout.is_zero() {
             self.http_timeout = DEFAULT_HTTP_TIMEOUT;
         }
+        if self.max_response_body_size == 0 {
+            self.max_response_body_size = DEFAULT_MAX_RESPONSE_BODY_SIZE;
+        }
+        if self.container_poll_timeout.is_zero() {
+            self.container_poll_timeout = DEFAULT_CONTAINER_POLL_TIMEOUT;
+        }
+        if self.container_poll_interval.is_zero() {
+            self.container_poll_interval =
+                DEFAULT_CONTAINER_POLL_INTERVAL.min(self.container_poll_timeout);
+        }
         if self.base_url.is_empty() {
             self.base_url = BASE_API_URL.to_owned();
         }
@@ -229,13 +273,52 @@ impl Config {
                 "http_timeout",
             ));
         }
-        if !self.base_url.starts_with("http://") && !self.base_url.starts_with("https://") {
+        if !(Duration::from_millis(100)..=Duration::from_secs(60))
+            .contains(&self.container_poll_interval)
+        {
             return Err(error::new_validation_error(
                 0,
-                "BaseURL must be a valid HTTP or HTTPS URL",
+                "Container poll interval must be between 100 milliseconds and 1 minute",
                 "",
-                "base_url",
+                "container_poll_interval",
             ));
+        }
+        if self.container_poll_interval > self.container_poll_timeout {
+            return Err(error::new_validation_error(
+                0,
+                "Container poll interval must not be longer than the timeout",
+                "",
+                "container_poll_interval",
+            ));
+        }
+        self.validate_base_url()
+    }
+
+    fn validate_base_url(&self) -> crate::Result<()> {
+        let refuse = |message: &str| Err(error::new_validation_error(0, message, "", "base_url"));
+        let url = match url::Url::parse(&self.base_url) {
+            Ok(url) if matches!(url.scheme(), "http" | "https") => url,
+            _ => return refuse("BaseURL must be a valid HTTP or HTTPS URL"),
+        };
+        if !url.username().is_empty() || url.password().is_some() {
+            return refuse("BaseURL must not contain user information");
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return refuse("BaseURL must not contain a query or fragment");
+        }
+        let is_loopback = match url.host() {
+            Some(url::Host::Domain(name)) => {
+                let name = name.trim_end_matches('.');
+                name == "localhost" || name.ends_with(".localhost")
+            }
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        if url.scheme() == "http" && !is_loopback && !self.allow_insecure_base_url {
+            return refuse(
+                "BaseURL must use HTTPS unless it targets a loopback host (set allow_insecure_base_url to override)",
+            );
         }
         Ok(())
     }
@@ -271,7 +354,7 @@ impl TokenInfo {
     /// becoming client state. Tokens loaded at construction are normalized in
     /// memory only; the backing store keeps its original spelling until the
     /// next [`set_token_info`](Client::set_token_info) writes through it.
-    fn normalized(&self) -> Self {
+    pub(crate) fn normalized(&self) -> Self {
         let mut normalized = self.clone();
         normalized.token_type = crate::auth::normalize_token_type(Some(&self.token_type));
         normalized
@@ -359,95 +442,45 @@ impl TokenStorage for MemoryTokenStorage {
 // Client
 // ---------------------------------------------------------------------------
 
-/// Thread-safe state behind RwLock.
-struct TokenState {
-    access_token: String,
-    token_info: Option<TokenInfo>,
-}
-
 /// Threads API client. Thread-safe; wrap in `Arc<Client>` to share across tasks.
 pub struct Client {
     config: Config,
-    pub(crate) http_client: HttpClient,
+    pub(crate) http_client: Arc<HttpClient>,
     rate_limiter: Option<Arc<RateLimiter>>,
-    pub(crate) token_storage: Box<dyn TokenStorage>,
-    token_state: RwLock<TokenState>,
+    pub(crate) tokens: Arc<Tokens>,
 }
 
 impl Client {
     /// Create a new client with the given configuration.
-    pub async fn new(mut config: Config) -> crate::Result<Self> {
-        config.set_defaults();
-        config.validate()?;
-
-        let rate_limiter = Arc::new(RateLimiter::new(&RateLimiterConfig::default()));
-
-        let http_client = HttpClient::new(
-            config.http_timeout,
-            config.retry_config.clone(),
-            Some(Arc::clone(&rate_limiter)),
-            Some(&config.base_url),
-            Some(&config.user_agent),
-        )?;
-
-        let token_storage: Box<dyn TokenStorage> = Box::new(MemoryTokenStorage::new());
-
-        // Try to load existing token
-        let (access_token, token_info) = if let Ok(info) = token_storage.load().await {
-            let info = info.normalized();
-            let at = info.access_token.clone();
-            (at, Some(info))
-        } else {
-            (String::new(), None)
-        };
-
-        Ok(Self {
-            config,
-            http_client,
-            rate_limiter: Some(rate_limiter),
-            token_storage,
-            token_state: RwLock::new(TokenState {
-                access_token,
-                token_info,
-            }),
-        })
+    pub async fn new(config: Config) -> crate::Result<Self> {
+        Self::with_token_storage(config, Box::new(MemoryTokenStorage::new())).await
     }
 
     /// Create a new client with custom token storage.
     pub async fn with_token_storage(
-        mut config: Config,
+        config: Config,
         token_storage: Box<dyn TokenStorage>,
     ) -> crate::Result<Self> {
+        let config = Self::checked(config)?;
+        let stored = token_storage.load().await.ok();
+        Self::assemble(config, Arc::new(Tokens::new(token_storage, stored)))
+    }
+
+    fn checked(mut config: Config) -> crate::Result<Config> {
         config.set_defaults();
         config.validate()?;
+        Ok(config)
+    }
 
+    /// Build the client from a checked configuration.
+    fn assemble(config: Config, tokens: Arc<Tokens>) -> crate::Result<Self> {
         let rate_limiter = Arc::new(RateLimiter::new(&RateLimiterConfig::default()));
-
-        let http_client = HttpClient::new(
-            config.http_timeout,
-            config.retry_config.clone(),
-            Some(Arc::clone(&rate_limiter)),
-            Some(&config.base_url),
-            Some(&config.user_agent),
-        )?;
-
-        let (access_token, token_info) = if let Ok(info) = token_storage.load().await {
-            let info = info.normalized();
-            let at = info.access_token.clone();
-            (at, Some(info))
-        } else {
-            (String::new(), None)
-        };
-
+        let http_client = HttpClient::from_config(&config, Arc::clone(&rate_limiter))?;
         Ok(Self {
             config,
-            http_client,
+            http_client: Arc::new(http_client),
             rate_limiter: Some(rate_limiter),
-            token_storage,
-            token_state: RwLock::new(TokenState {
-                access_token,
-                token_info,
-            }),
+            tokens,
         })
     }
 
@@ -469,21 +502,8 @@ impl Client {
     /// refresh proactively (e.g. call [`refresh_token`](Self::refresh_token)
     /// periodically) rather than relying on
     /// [`is_token_expiring_soon`](Self::is_token_expiring_soon).
-    pub async fn with_token(mut config: Config, access_token: &str) -> crate::Result<Self> {
-        config.set_defaults();
-        config.validate()?;
-
-        let rate_limiter = Arc::new(RateLimiter::new(&RateLimiterConfig::default()));
-
-        let http_client = HttpClient::new(
-            config.http_timeout,
-            config.retry_config.clone(),
-            Some(Arc::clone(&rate_limiter)),
-            Some(&config.base_url),
-            Some(&config.user_agent),
-        )?;
-
-        let token_storage: Box<dyn TokenStorage> = Box::new(MemoryTokenStorage::new());
+    pub async fn with_token(config: Config, access_token: &str) -> crate::Result<Self> {
+        let config = Self::checked(config)?;
 
         // Set a temporary token so we can call debug_token
         let temp_info = TokenInfo {
@@ -493,23 +513,17 @@ impl Client {
             user_id: String::new(),
             created_at: Utc::now(),
         };
-
-        let client = Self {
-            config,
-            http_client,
-            rate_limiter: Some(rate_limiter),
-            token_storage,
-            token_state: RwLock::new(TokenState {
-                access_token: access_token.to_owned(),
-                token_info: Some(temp_info),
-            }),
-        };
+        let tokens = Tokens::new(Box::new(MemoryTokenStorage::new()), Some(temp_info));
+        let client = Self::assemble(config, Arc::new(tokens))?;
 
         // Validate and get accurate token information via debug_token. If that
         // endpoint fails (graph.threads.net returns HTTP 500 for valid tokens
         // on dev-mode apps), fall back to a /me call which reliably validates
         // the token and returns the user ID needed to bootstrap TokenInfo.
         let debug_err = match client.debug_token(access_token).await {
+            Ok(resp) if resp.data.is_valid && resp.data.user_id.is_empty() => {
+                error::new_api_error(0, "debug_token returned no user ID", "", "")
+            }
             Ok(debug_resp) => {
                 client
                     .set_token_from_debug_info(access_token, &debug_resp)
@@ -550,7 +564,7 @@ impl Client {
             .set_token_info(TokenInfo {
                 access_token: access_token.to_owned(),
                 token_type: crate::constants::TOKEN_TYPE_BEARER.to_owned(),
-                expires_at: Utc::now() + chrono::Duration::days(60),
+                expires_at: Utc::now() + LONG_LIVED_LIFETIME,
                 user_id: me.id,
                 created_at: Utc::now(),
             })
@@ -567,72 +581,48 @@ impl Client {
 
     // ---- Token management ----
 
-    /// Set token information (thread-safe).
+    /// Set token information (thread-safe). If only storing it fails, the
+    /// client uses the new token and returns the storage's error.
     pub async fn set_token_info(&self, token_info: TokenInfo) -> crate::Result<()> {
-        let token_info = token_info.normalized();
-        self.token_storage.store(&token_info).await?;
-        let mut state = self.token_state.write().await;
-        state.access_token = token_info.access_token.clone();
-        state.token_info = Some(token_info);
-        Ok(())
+        self.tokens.set(token_info).await
     }
 
     /// Get a copy of the current token info.
     pub async fn get_token_info(&self) -> Option<TokenInfo> {
-        self.token_state.read().await.token_info.clone()
+        self.tokens.get().await
     }
 
     /// Returns `true` if the client has a valid access token.
     pub async fn is_authenticated(&self) -> bool {
-        let state = self.token_state.read().await;
-        !state.access_token.is_empty() && state.token_info.is_some()
+        !self.access_token().await.is_empty()
     }
 
     /// Returns `true` if the current token has expired.
     pub async fn is_token_expired(&self) -> bool {
-        let state = self.token_state.read().await;
-        match &state.token_info {
-            Some(info) => Utc::now() > info.expires_at,
-            None => true,
-        }
+        self.is_token_expiring_soon(Duration::ZERO).await
     }
 
     /// Returns `true` if the token expires within the given duration.
     pub async fn is_token_expiring_soon(&self, within: Duration) -> bool {
-        let state = self.token_state.read().await;
-        match &state.token_info {
-            Some(info) => {
-                let threshold = Utc::now()
-                    + chrono::Duration::from_std(within).unwrap_or(chrono::Duration::zero());
-                threshold > info.expires_at
-            }
-            None => true,
-        }
+        let token = self.tokens.get().await;
+        token.is_none_or(|token| token.expires_within(within))
     }
 
     /// Clear the current token from the client and storage.
     pub async fn clear_token(&self) -> crate::Result<()> {
-        self.token_storage.delete().await?;
-        let mut state = self.token_state.write().await;
-        state.access_token.clear();
-        state.token_info = None;
-        Ok(())
+        self.tokens.clear().await
     }
 
     /// Get the current access token.
     pub async fn access_token(&self) -> String {
-        self.token_state.read().await.access_token.clone()
+        let token = self.tokens.get().await;
+        token.map(|token| token.access_token).unwrap_or_default()
     }
 
     /// Get the user ID from the current token info.
     pub(crate) async fn user_id(&self) -> String {
-        self.token_state
-            .read()
-            .await
-            .token_info
-            .as_ref()
-            .map(|t| t.user_id.clone())
-            .unwrap_or_default()
+        let token = self.tokens.get().await;
+        token.map(|token| token.user_id).unwrap_or_default()
     }
 
     // ---- Config access ----
@@ -644,35 +634,8 @@ impl Client {
 
     /// Consume this client and create a new one with the given config,
     /// preserving the current token state.
-    pub async fn update_config(self, mut new_config: Config) -> crate::Result<Client> {
-        new_config.set_defaults();
-        new_config.validate()?;
-
-        let rate_limiter = Arc::new(RateLimiter::new(&RateLimiterConfig::default()));
-
-        let http_client = HttpClient::new(
-            new_config.http_timeout,
-            new_config.retry_config.clone(),
-            Some(Arc::clone(&rate_limiter)),
-            Some(&new_config.base_url),
-            Some(&new_config.user_agent),
-        )?;
-
-        let state = self.token_state.read().await;
-        let access_token = state.access_token.clone();
-        let token_info = state.token_info.clone();
-        drop(state);
-
-        Ok(Client {
-            config: new_config,
-            http_client,
-            rate_limiter: Some(rate_limiter),
-            token_storage: self.token_storage,
-            token_state: RwLock::new(TokenState {
-                access_token,
-                token_info,
-            }),
-        })
+    pub async fn update_config(self, new_config: Config) -> crate::Result<Client> {
+        Self::assemble(Self::checked(new_config)?, self.tokens)
     }
 
     // ---- Rate limit access ----
@@ -786,6 +749,60 @@ mod tests {
         assert!(cfg.validate().is_err());
     }
 
+    #[test]
+    fn test_config_validate_base_url() {
+        let check = |url: &str, allow_insecure| {
+            let mut cfg = test_config();
+            cfg.base_url = url.into();
+            cfg.allow_insecure_base_url = allow_insecure;
+            cfg.validate().is_ok()
+        };
+        for ok in [
+            "https://gateway.example.com/threads/",
+            "http://localhost:8080",
+            "http://api.localhost",
+            "http://127.0.0.1:1",
+            "http://[::1]:1",
+        ] {
+            assert!(check(ok, false), "{ok}");
+        }
+        for bad in [
+            "ftp://example.com",
+            "graph.threads.net",
+            "https://user:pass@example.com",
+            "https://example.com?x=1",
+        ] {
+            assert!(!check(bad, true), "{bad}");
+        }
+        assert!(!check("http://gateway.internal", false));
+        assert!(!check("http://localhost.example.com", false));
+        assert!(check("http://gateway.internal", true));
+    }
+
+    #[test]
+    fn test_config_validate_container_poll() {
+        let check = |timeout_ms, interval_ms| {
+            let mut cfg = test_config();
+            cfg.container_poll_timeout = Duration::from_millis(timeout_ms);
+            cfg.container_poll_interval = Duration::from_millis(interval_ms);
+            cfg.set_defaults();
+            cfg.validate().is_ok()
+        };
+        assert!(check(0, 0), "zero means the default");
+        assert!(check(500, 0));
+        assert!(check(300_000, 60_000));
+        assert!(!check(300_000, 60_001));
+        assert!(!check(300_000, 99));
+        assert!(!check(500, 1000), "would never check twice");
+    }
+
+    #[test]
+    fn test_config_share_to_instagram_scope() {
+        let mut cfg = test_config();
+        cfg.scopes.push("threads_share_to_instagram".into());
+        cfg.validate().unwrap();
+    }
+
     #[tokio::test]
     async fn test_memory_token_storage() {
         let storage = MemoryTokenStorage::new();
@@ -877,9 +894,6 @@ mod tests {
         assert!(status.is_some());
         assert_eq!(status.unwrap().limit, 100);
     }
-
-    // with_token requires a live API call (debug_token), so it is tested
-    // in examples/validate.rs rather than here.
 
     #[tokio::test]
     async fn test_client_update_config() {

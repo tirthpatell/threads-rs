@@ -84,6 +84,11 @@ id_newtype!(
     LocationId
 );
 
+id_newtype!(
+    /// Unique identifier for a trending topic.
+    TrendId
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
