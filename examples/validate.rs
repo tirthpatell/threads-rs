@@ -183,7 +183,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     run(
         "get_oembed",
         client
-            .get_oembed("https://www.threads.com/@threads", None)
+            .get_oembed("https://www.threads.com/@zuck", None)
             .await
             .map(|r| format!("{} bytes of HTML", r.html.len())),
     );
@@ -257,8 +257,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_test("create + delete image post");
     let content = ImagePostContent {
         text: Some(format!("Rust integration test image {}", now_str())),
-        image_url: "https://picsur.threadsutil.cc/i/21d9256b-52f4-48c4-8093-3be5022c111a.jpg"
-            .into(),
+        image_url: "https://www.gstatic.com/webp/gallery/1.jpg".into(),
         alt_text: Some("Integration test image".into()),
         ..Default::default()
     };
@@ -275,8 +274,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_test("create + delete image post with media spoiler");
     let content = ImagePostContent {
         text: Some(format!("Rust spoiler image test {}", now_str())),
-        image_url: "https://picsur.threadsutil.cc/i/21d9256b-52f4-48c4-8093-3be5022c111a.jpg"
-            .into(),
+        image_url: "https://www.gstatic.com/webp/gallery/1.jpg".into(),
         alt_text: Some("Spoiler image".into()),
         is_spoiler_media: true,
         ..Default::default()
@@ -323,14 +321,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let c1 = client
         .create_media_container(
             "IMAGE",
-            "https://picsur.threadsutil.cc/i/21d9256b-52f4-48c4-8093-3be5022c111a.jpg",
+            "https://www.gstatic.com/webp/gallery/1.jpg",
             Some("Carousel image 1"),
         )
         .await;
     let c2 = client
         .create_media_container(
             "IMAGE",
-            "https://picsur.threadsutil.cc/i/ae8bbb4e-a8dd-4c2b-ae9e-3103b8e26285.jpg",
+            "https://www.gstatic.com/webp/gallery/2.jpg",
             Some("Carousel image 2"),
         )
         .await;
