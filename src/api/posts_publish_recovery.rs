@@ -68,7 +68,8 @@ impl Client {
     /// Turn a failed publish into the post, if it is live after all, or into
     /// the error for the caller:
     ///
-    /// 1. Poll the container's status briefly until it flips to PUBLISHED.
+    /// 1. Poll the container's status briefly until it flips to PUBLISHED,
+    ///    unless `is_live` says that it already was before this publish.
     /// 2. Publish the container again. For a published container the API does
     ///    not publish twice; it returns the ID of the existing post.
     /// 3. If that is refused too, look for the post among the user's recent
@@ -76,11 +77,14 @@ impl Client {
     pub(crate) async fn recover_publish(
         &self,
         container_id: &ContainerId,
+        is_live: bool,
         publish_start: DateTime<Utc>,
         publish_err: Error,
         content: Option<ContainerContent<'_>>,
     ) -> crate::Result<Post> {
-        let outcome = if may_be_live(&publish_err) {
+        let outcome = if is_live {
+            Outcome::Published
+        } else if may_be_live(&publish_err) {
             self.publish_outcome(container_id, is_false_failure(&publish_err))
                 .await
         } else {

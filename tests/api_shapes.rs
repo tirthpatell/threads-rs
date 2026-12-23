@@ -357,6 +357,33 @@ async fn retry_after_is_waited_for_or_reported() {
 }
 
 #[tokio::test]
+async fn retry_waits_for_a_limit_another_request_ran_into() {
+    let down = answer(503, json!({"error": {"message": "down", "code": 2}}));
+    let reset = (Utc::now().timestamp() + 3).to_string();
+    let limited = answer(429, json!({"error": {"message": "x", "code": 1}}))
+        .insert_header("x-ratelimit-remaining", "0")
+        .insert_header("x-ratelimit-reset", reset.as_str());
+    let api = Api::start(vec![
+        ("GET /5", vec![down, ok(json!({"id": "5"}))]),
+        ("GET /6", vec![limited]),
+    ])
+    .await;
+    let mut config = api.config();
+    config.retry_config.initial_delay = Duration::from_millis(300);
+    config.retry_config.max_delay = Duration::from_millis(300);
+    let client = client_with(config).await;
+    let (retried, refused) = (PostId::from("5"), PostId::from("6"));
+    let start = Instant::now();
+    let (post, limited) = tokio::join!(client.get_post(&retried), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.get_post(&refused).await
+    });
+    assert!(limited.unwrap_err().is_rate_limit());
+    post.unwrap();
+    assert!(start.elapsed() > Duration::from_millis(1500));
+}
+
+#[tokio::test]
 async fn user_message_is_reported() {
     let body = json!({"error": {
         "message": "The requested resource does not exist", "code": 24, "error_subcode": 4_279_056,
@@ -476,6 +503,13 @@ async fn trending_topics() {
     for bad in ["", "USA", "1A"] {
         assert!(client.get_trending_topics(bad).await.is_err(), "{bad}");
     }
+    let both_cursors = TrendingPostsOptions {
+        before: Some("a".into()),
+        after: Some("b".into()),
+        ..Default::default()
+    };
+    let refused = client.get_trending_topic_posts(&topics[0].trend_id, Some(&both_cursors));
+    assert!(refused.await.unwrap_err().is_validation());
     let missing = client.get_trending_topic_posts(&"".into(), None).await;
     assert!(missing.unwrap_err().is_validation());
 }

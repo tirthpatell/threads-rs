@@ -55,6 +55,7 @@ impl Client {
         )]);
         if let Some(opts) = opts {
             validation::validate_limit(opts.limit)?;
+            validation::validate_cursors(opts.before.as_deref(), opts.after.as_deref())?;
             set_name(&mut params, "trending_post_type", opts.post_type.as_ref());
             set_paging(
                 &mut params,

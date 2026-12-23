@@ -310,11 +310,7 @@ impl HttpClient {
         access_token: &str,
         retry: Retry,
     ) -> crate::Result<Response> {
-        if let Some(ref rl) = self.rate_limiter {
-            if rl.should_wait().await {
-                rl.wait().await?;
-            }
-        }
+        self.wait_for_rate_limit().await?;
 
         let max_retries = match retry {
             Retry::Never => 0,
@@ -359,6 +355,7 @@ impl HttpClient {
                 error = %err,
                 "Retrying HTTP request"
             );
+            let is_limited = err.is_rate_limit();
             if retry == Retry::Publish && error::may_have_worked(&err) {
                 open_attempt = Some(err);
             }
@@ -367,6 +364,18 @@ impl HttpClient {
                 Duration::try_from_secs_f64(delay.as_secs_f64() * self.retry_config.backoff_factor)
                     .unwrap_or(max_delay)
                     .min(max_delay);
+            // Another request can have hit the limit meanwhile. After a refusal
+            // of its own, a request waits only as long as the API told it to.
+            if !is_limited {
+                self.wait_for_rate_limit().await?;
+            }
+        }
+    }
+
+    async fn wait_for_rate_limit(&self) -> crate::Result<()> {
+        match self.rate_limiter {
+            Some(ref limiter) if limiter.should_wait().await => limiter.wait().await,
+            _ => Ok(()),
         }
     }
 

@@ -265,6 +265,20 @@ async fn live_post_that_cannot_be_found_is_reported_as_live() {
 }
 
 #[tokio::test]
+async fn published_container_stays_published_when_the_api_refuses() {
+    let limited = answer(403, json!({"error": {"message": "limit", "code": 4}}));
+    let api = api(vec![
+        (STATUS, vec![status("PUBLISHED")]),
+        (PUBLISH, vec![limited]),
+    ])
+    .await;
+    let client = api.client().await;
+    let err = client.publish_container(&"c1".into()).await.unwrap_err();
+    assert!(matches!(&err, Error::PostFetch { post_id: None, .. }));
+    assert_not_temporary(&err);
+}
+
+#[tokio::test]
 async fn reply_is_found_among_the_replies() {
     let post = json!({"id": "post", "text": "hi", "media_type": "TEXT_POST"});
     let reply = json!({"id": "reply", "text": "hi", "media_type": "TEXT_POST", "is_reply": true, "replied_to": {"id": "9"}});
@@ -341,6 +355,29 @@ async fn container_that_never_gets_ready_times_out() {
         Error::ContainerTimeout { container_id, attempts: 3 } if container_id.0 == "c1"
     ));
     assert_eq!(api.count(PUBLISH).await, 0);
+}
+
+#[tokio::test]
+async fn hanging_status_check_ends_with_the_time() {
+    let ready = ok(json!({"id": "i1", "status": "FINISHED"}));
+    let hanging = ok(json!({"id": "i2", "status": "FINISHED"})).set_delay(Duration::from_secs(5));
+    let api = api(vec![("GET /i1", vec![ready]), ("GET /i2", vec![hanging])]).await;
+    let mut config = api.config();
+    config.container_poll_timeout = Duration::from_millis(500);
+    let content = CarouselPostContent {
+        children: vec!["i1".into(), "i2".into()],
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let err = client_with(config)
+        .await
+        .create_carousel_post(&content)
+        .await;
+    assert!(matches!(
+        err.unwrap_err(),
+        Error::ContainerTimeout { container_id, .. } if container_id.0 == "i2"
+    ));
+    assert!(start.elapsed() < Duration::from_secs(2));
 }
 
 #[tokio::test]

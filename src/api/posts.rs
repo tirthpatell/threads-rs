@@ -235,14 +235,15 @@ impl Client {
         container_id: &ContainerId,
         content: Option<ContainerContent<'_>>,
     ) -> crate::Result<Post> {
-        self.wait_for_containers(std::slice::from_ref(container_id))
+        let is_live = self
+            .wait_for_containers(std::slice::from_ref(container_id))
             .await?;
 
         let publish_start = chrono::Utc::now();
         match self.post_publish(container_id).await {
             Ok(published) => self.finish_published(container_id, published).await,
             Err(err) => {
-                self.recover_publish(container_id, publish_start, err, content)
+                self.recover_publish(container_id, is_live, publish_start, err, content)
                     .await
             }
         }
@@ -282,36 +283,46 @@ impl Client {
     }
 
     /// Check the status of the containers until all of them can be published.
-    async fn wait_for_containers(&self, container_ids: &[ContainerId]) -> crate::Result<()> {
+    /// Returns whether one of them already is.
+    async fn wait_for_containers(&self, container_ids: &[ContainerId]) -> crate::Result<bool> {
         let interval = self.config().container_poll_interval;
+        let max_wait = self.config().container_poll_timeout;
         let start = Instant::now();
         let mut pending: Vec<&ContainerId> = container_ids.iter().collect();
-        for attempt in 1.. {
-            let checks = pending.iter().map(|id| self.is_container_ready(id));
-            let mut ready = try_join_all(checks).await?.into_iter();
-            pending.retain(|_| ready.next() != Some(true));
+        let mut published = false;
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let left = max_wait.saturating_sub(start.elapsed());
+            let checks = pending.iter().map(|id| async move {
+                // A check that takes too long counts as not ready
+                let check = tokio::time::timeout(left, self.container_readiness(id));
+                check.await.unwrap_or(Ok(Readiness::Pending))
+            });
+            let results = try_join_all(checks).await?;
+            published |= results.contains(&Readiness::Published);
+            let mut results = results.into_iter();
+            pending.retain(|_| results.next() == Some(Readiness::Pending));
 
             let Some(&container_id) = pending.first() else {
-                break;
+                return Ok(published);
             };
-            if start.elapsed() + interval > self.config().container_poll_timeout {
+            if start.elapsed() + interval > max_wait {
                 return Err(Error::ContainerTimeout {
                     container_id: container_id.clone(),
-                    attempts: attempt,
+                    attempts,
                 });
             }
             tokio::time::sleep(interval).await;
         }
-        Ok(())
     }
 
     /// Whether the container can be published. One that never will is an error.
-    async fn is_container_ready(&self, container_id: &ContainerId) -> crate::Result<bool> {
+    async fn container_readiness(&self, container_id: &ContainerId) -> crate::Result<Readiness> {
         let status = self.get_container_status(container_id).await?;
         match status.status.as_str() {
-            constants::CONTAINER_STATUS_FINISHED | constants::CONTAINER_STATUS_PUBLISHED => {
-                Ok(true)
-            }
+            constants::CONTAINER_STATUS_FINISHED => Ok(Readiness::Ready),
+            constants::CONTAINER_STATUS_PUBLISHED => Ok(Readiness::Published),
             constants::CONTAINER_STATUS_ERROR | constants::CONTAINER_STATUS_EXPIRED => {
                 Err(Error::Container {
                     container_id: container_id.clone(),
@@ -319,9 +330,18 @@ impl Client {
                     message: status.error_message.unwrap_or_default(),
                 })
             }
-            _ => Ok(false),
+            _ => Ok(Readiness::Pending),
         }
     }
+}
+
+/// What the status of a container says about publishing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    Pending,
+    Ready,
+    /// Its post is live. Publishing it again returns the ID.
+    Published,
 }
 
 /// Read the response to a request that created something: a post, or a

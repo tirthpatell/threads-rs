@@ -250,7 +250,7 @@ The publishing methods have errors of their own. Creating a post again is safe o
 | `Container` | No | Fix the media and create the post again |
 | `ContainerTimeout` | No | Call `publish_container` with its `container_id` later. If that is a carousel item, create the carousel again |
 | `Publish` | Usually not | Call `publish_container` with its `container_id`; it never publishes twice |
-| `PostFetch` | Yes | Do not repeat the call. `post_id` names the post, if it is known |
+| `PostFetch` | Yes | Do not repeat the call. `post_id` names the post, if it is known; if not, `publish_container` with its `container_id` can still return it |
 
 Any other error of a `create_*` method means that no post was created. The exception is text with `auto_publish_text`: check the account before you repeat the call, unless the error is a rate limit. The same goes for `repost_post`. After any other error of `publish_container`, call it again.
 

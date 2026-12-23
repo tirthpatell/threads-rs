@@ -17,6 +17,19 @@ use crate::types::{
 /// Regex matching HTTP(S) URLs.
 static URL_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://[^\s]+").unwrap());
 
+/// Validate that `before` and `after` are not both set.
+pub fn validate_cursors(before: Option<&str>, after: Option<&str>) -> crate::Result<()> {
+    if before.is_some() && after.is_some() {
+        return Err(new_validation_error(
+            400,
+            "before and after cursors cannot both be specified",
+            "conflicting cursors",
+            "before",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate that an optional limit does not exceed `MAX_POSTS_PER_REQUEST`.
 ///
 /// Works with any options type — just pass `opts.limit` directly.
@@ -314,14 +327,7 @@ pub fn validate_pagination_options(opts: &PaginationOptions) -> crate::Result<()
             ));
         }
     }
-    if opts.before.is_some() && opts.after.is_some() {
-        return Err(new_validation_error(
-            400,
-            "before and after cursors cannot both be specified",
-            "conflicting cursors",
-            "before",
-        ));
-    }
+    validate_cursors(opts.before.as_deref(), opts.after.as_deref())?;
     Ok(())
 }
 
@@ -337,14 +343,7 @@ pub fn validate_replies_options(opts: &RepliesOptions) -> crate::Result<()> {
             ));
         }
     }
-    if opts.before.is_some() && opts.after.is_some() {
-        return Err(new_validation_error(
-            400,
-            "before and after cursors cannot both be specified",
-            "conflicting cursors",
-            "before",
-        ));
-    }
+    validate_cursors(opts.before.as_deref(), opts.after.as_deref())?;
     Ok(())
 }
 
@@ -360,14 +359,7 @@ pub fn validate_pending_replies_options(opts: &PendingRepliesOptions) -> crate::
             ));
         }
     }
-    if opts.before.is_some() && opts.after.is_some() {
-        return Err(new_validation_error(
-            400,
-            "before and after cursors cannot both be specified",
-            "conflicting cursors",
-            "before",
-        ));
-    }
+    validate_cursors(opts.before.as_deref(), opts.after.as_deref())?;
     Ok(())
 }
 
@@ -384,14 +376,7 @@ pub fn validate_search_options(opts: &SearchOptions) -> crate::Result<()> {
         }
     }
 
-    if opts.before.is_some() && opts.after.is_some() {
-        return Err(new_validation_error(
-            400,
-            "before and after cursors cannot both be specified",
-            "conflicting cursors",
-            "before",
-        ));
-    }
+    validate_cursors(opts.before.as_deref(), opts.after.as_deref())?;
 
     if let Some(since) = opts.since {
         if since < MIN_SEARCH_TIMESTAMP {
@@ -526,14 +511,7 @@ pub fn validate_posts_options(opts: &PostsOptions) -> crate::Result<()> {
         }
     }
 
-    if opts.before.is_some() && opts.after.is_some() {
-        return Err(new_validation_error(
-            400,
-            "before and after cursors cannot both be specified",
-            "conflicting cursors",
-            "before",
-        ));
-    }
+    validate_cursors(opts.before.as_deref(), opts.after.as_deref())?;
 
     if let (Some(since), Some(until)) = (opts.since, opts.until) {
         if since > until {
