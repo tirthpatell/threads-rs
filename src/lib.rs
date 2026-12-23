@@ -1,12 +1,14 @@
 #![warn(missing_docs)]
 
-//! Rust client library for the [Meta Threads API](https://developers.facebook.com/docs/threads).
+//! Rust client library for the [Meta Threads API](https://developers.facebook.com/documentation/threads).
 //!
 //! # Features
 //!
-//! - Full Threads API coverage: posts, replies, insights, user profiles, search, and location tagging
+//! - Full Threads API coverage: posts, replies, insights, user profiles, search, location tagging, trending topics, and oEmbed
 //! - OAuth 2.0 authentication with short-lived and long-lived token exchange
+//! - Tokens are refreshed on their own before they expire
 //! - Automatic rate limiting and retry with exponential backoff
+//! - Publishing that recovers posts the API published but reported as failed
 //! - Cursor-based pagination helpers
 //! - Strongly typed request/response models
 //! - Pluggable token storage
@@ -45,6 +47,7 @@ pub mod http;
 pub mod pagination;
 /// Rate limiter for API request throttling.
 pub mod rate_limit;
+mod token;
 /// Input validation helpers.
 pub mod validation;
 

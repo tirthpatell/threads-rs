@@ -30,11 +30,6 @@ pub const MIN_CAROUSEL_ITEMS: usize = 2;
 /// Maximum items in a carousel.
 pub const MAX_CAROUSEL_ITEMS: usize = 20;
 
-// --- Reply processing ---
-
-/// Recommended delay before publishing reply.
-pub const REPLY_PUBLISH_DELAY: Duration = Duration::from_secs(10);
-
 // --- Poll limits ---
 
 /// Minimum number of poll options.
@@ -61,6 +56,14 @@ pub const MAX_ALT_TEXT_LENGTH: usize = 1000;
 /// Minimum timestamp for search queries (July 5, 2023).
 pub const MIN_SEARCH_TIMESTAMP: i64 = 1_688_540_400;
 
+// --- oEmbed limits ---
+
+/// Minimum `max_width` of an embed in pixels.
+pub const MIN_OEMBED_WIDTH: u32 = 320;
+
+/// Maximum `max_width` of an embed in pixels.
+pub const MAX_OEMBED_WIDTH: u32 = 658;
+
 // --- Token types ---
 
 /// Canonical `token_type` value; the API returns it lowercase or omits it.
@@ -76,6 +79,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Default HTTP request timeout.
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default maximum response body size (16 MiB).
+pub const DEFAULT_MAX_RESPONSE_BODY_SIZE: usize = 16 << 20;
+
 // --- API Endpoints ---
 
 /// Base URL for the Threads Graph API.
@@ -83,8 +89,35 @@ pub const BASE_API_URL: &str = "https://graph.threads.net";
 
 // --- Field sets for API requests ---
 
+macro_rules! poll_fields {
+    () => {
+        "poll_attachment{option_a,option_b,option_c,option_d,option_a_votes_percentage,option_b_votes_percentage,option_c_votes_percentage,option_d_votes_percentage,total_votes,expiration_timestamp}"
+    };
+}
+
+/// Poll fields. For a plain `poll_attachment` the API returns only the
+/// options, without the votes.
+pub const POLL_FIELDS: &str = poll_fields!();
+
 /// Default field set for post queries.
-pub const POST_EXTENDED_FIELDS: &str = "id,media_product_type,media_type,media_url,permalink,owner,username,text,timestamp,shortcode,thumbnail_url,children,is_quote_post,alt_text,link_attachment_url,has_replies,reply_audience,quoted_post,reposted_post,gif_url,is_verified,profile_picture_url,poll_attachment,topic_tag,is_spoiler_media,text_entities,text_attachment,location_id,location,allowlisted_country_codes,ghost_post_status,ghost_post_expiration_timestamp,is_reply,root_post,replied_to,is_reply_owned_by_me,hide_status,reply_approval_status";
+pub const POST_EXTENDED_FIELDS: &str = concat!(
+    "id,media_product_type,media_type,media_url,permalink,owner,username,text,timestamp,shortcode,thumbnail_url,children,is_quote_post,alt_text,link_attachment_url,has_replies,reply_audience,quoted_post,reposted_post,gif_url,is_verified,profile_picture_url,",
+    poll_fields!(),
+    ",topic_tag,is_spoiler_media,text_entities,text_attachment,location_id,location,allowlisted_country_codes,ghost_post_status,ghost_post_expiration_timestamp,is_reply,root_post,replied_to,is_reply_owned_by_me,hide_status,reply_approval_status"
+);
+
+/// Default field set for posts of other users: [`POST_EXTENDED_FIELDS`]
+/// without `owner` and `allowlisted_country_codes`, which only the author can
+/// read. The API refuses the whole request over the latter.
+pub const PUBLIC_POST_FIELDS: &str = concat!(
+    "id,media_product_type,media_type,media_url,permalink,username,text,timestamp,shortcode,thumbnail_url,children,is_quote_post,alt_text,link_attachment_url,has_replies,reply_audience,quoted_post,reposted_post,gif_url,is_verified,profile_picture_url,",
+    poll_fields!(),
+    ",topic_tag,is_spoiler_media,text_entities,text_attachment,location_id,location,ghost_post_status,ghost_post_expiration_timestamp,is_reply,root_post,replied_to,is_reply_owned_by_me,hide_status,reply_approval_status"
+);
+
+/// Default field set for the posts of a trending topic.
+pub const TRENDING_POST_FIELDS: &str =
+    "id,username,text,timestamp,media_type,media_url,gif_url,permalink";
 
 /// Field set for ghost/ephemeral post queries.
 pub const GHOST_POST_FIELDS: &str = "id,media_product_type,media_type,media_url,permalink,owner,username,text,timestamp,shortcode,thumbnail_url,ghost_post_status,ghost_post_expiration_timestamp";
@@ -93,11 +126,19 @@ pub const GHOST_POST_FIELDS: &str = "id,media_product_type,media_type,media_url,
 pub const USER_PROFILE_FIELDS: &str = "id,username,name,threads_profile_picture_url,threads_biography,is_verified,is_eligible_for_geo_gating,recently_searched_keywords";
 
 /// Field set for reply queries (`/{media-id}/replies` and `/{media-id}/conversation`).
-pub const REPLY_FIELDS: &str = "id,media_product_type,media_type,media_url,permalink,username,text,timestamp,shortcode,thumbnail_url,children,is_quote_post,has_replies,root_post,replied_to,is_reply,is_reply_owned_by_me,reply_audience,quoted_post,reposted_post,gif_url,hide_status,topic_tag,is_verified,profile_picture_url";
+pub const REPLY_FIELDS: &str = concat!(
+    "id,media_product_type,media_type,media_url,permalink,username,text,timestamp,shortcode,thumbnail_url,children,is_quote_post,has_replies,root_post,replied_to,is_reply,is_reply_owned_by_me,reply_audience,quoted_post,reposted_post,gif_url,hide_status,",
+    poll_fields!(),
+    ",topic_tag,is_verified,profile_picture_url"
+);
 
 /// Field set for pending reply queries (`/{media-id}/pending_replies`).
-/// Includes `reply_approval_status` and `alt_text` which are only valid for pending replies.
-pub const PENDING_REPLY_FIELDS: &str = "id,media_product_type,media_type,media_url,permalink,username,text,timestamp,shortcode,thumbnail_url,children,is_quote_post,has_replies,root_post,replied_to,is_reply,is_reply_owned_by_me,reply_audience,quoted_post,reposted_post,gif_url,alt_text,hide_status,topic_tag,is_verified,profile_picture_url,reply_approval_status";
+/// Also has `alt_text` and `reply_approval_status`.
+pub const PENDING_REPLY_FIELDS: &str = concat!(
+    "id,media_product_type,media_type,media_url,permalink,username,text,timestamp,shortcode,thumbnail_url,children,is_quote_post,has_replies,root_post,replied_to,is_reply,is_reply_owned_by_me,reply_audience,quoted_post,reposted_post,gif_url,alt_text,hide_status,",
+    poll_fields!(),
+    ",topic_tag,is_verified,profile_picture_url,reply_approval_status"
+);
 
 /// Field set for public user profile queries.
 pub const PUBLIC_USER_FIELDS: &str = "username,name,profile_picture_url,biography,is_verified,follower_count,likes_count,quotes_count,replies_count,reposts_count,views_count";
@@ -124,13 +165,12 @@ pub const CONTAINER_STATUS_ERROR: &str = "ERROR";
 /// Container status: expired.
 pub const CONTAINER_STATUS_EXPIRED: &str = "EXPIRED";
 
-/// Maximum number of polling attempts for container status.
-/// Documentation recommends querying once per minute for no more than 5 minutes.
-pub const DEFAULT_CONTAINER_POLL_MAX_ATTEMPTS: u32 = 5;
+/// Default interval between checks of a container's status.
+pub const DEFAULT_CONTAINER_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Interval between polling attempts.
-/// Documentation recommends querying once per minute.
-pub const DEFAULT_CONTAINER_POLL_INTERVAL: Duration = Duration::from_secs(60);
+/// Default time a container may take to be ready: the longest Meta recommends
+/// to keep checking.
+pub const DEFAULT_CONTAINER_POLL_TIMEOUT: Duration = Duration::from_secs(300);
 
 // --- Media types ---
 
@@ -161,8 +201,13 @@ pub const ERR_EMPTY_USER_ID: &str = "User ID is required";
 pub const ERR_EMPTY_CONTAINER_ID: &str = "Container ID is required";
 /// Validation error message: search query required.
 pub const ERR_EMPTY_SEARCH_QUERY: &str = "Search query is required";
+/// Validation error message: trend ID required.
+pub const ERR_EMPTY_TREND_ID: &str = "Trend ID is required";
 
 // --- API Error Codes ---
+
+/// Meta's code for a missing permission.
+pub const ERR_CODE_PERMISSION: u16 = 10;
 
 /// Returned when a post contains more than 5 unique links.
 pub const ERR_CODE_LINK_LIMIT_EXCEEDED: &str = "THREADS_API__LINK_LIMIT_EXCEEDED";

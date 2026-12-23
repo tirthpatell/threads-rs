@@ -5,9 +5,9 @@ use super::common::{
     ReplyAudience, ReplyControl, TextAttachment, TextEntitiesResponse, TextEntity,
 };
 use super::ids::{ContainerId, PostId};
-use super::location::Location;
+use super::location::{Location, tagged_location};
 use super::pagination::Paging;
-use super::time::ThreadsTime;
+use super::time::{ThreadsTime, optional_time};
 
 /// A Threads post with all metadata and content.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,7 +27,11 @@ pub struct Post {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permalink: Option<String>,
     /// When the post was created.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_time",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub timestamp: Option<ThreadsTime>,
     /// Author's username.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,7 +100,11 @@ pub struct Post {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ghost_post_status: Option<String>,
     /// When the ghost post expires.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_time",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ghost_post_expiration_timestamp: Option<ThreadsTime>,
     /// Whether the post author is verified on Threads.
     #[serde(default)]
@@ -123,8 +131,21 @@ pub struct Post {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location_id: Option<String>,
     /// Location details tagged in the post.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "tagged_location",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub location: Option<Location>,
+    /// `SUCCESS` or `FAILED` on a post just published with
+    /// `share_to_instagram`. `None` means the API did not say whether the Story
+    /// was created.
+    #[serde(
+        default,
+        rename = "crossreshare_to_ig_status",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub share_to_instagram_status: Option<String>,
 }
 
 /// Generic post content base.
@@ -150,7 +171,8 @@ pub struct PostContent {
 pub struct TextPostContent {
     /// Post text content.
     pub text: String,
-    /// Link attachment URL.
+    /// Link attachment URL. A link to a Threads post quotes that post instead,
+    /// and is ignored when `quoted_post_id` is also set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_attachment: Option<String>,
     /// Poll attachment options.
@@ -171,7 +193,9 @@ pub struct TextPostContent {
     /// Location ID to tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location_id: Option<String>,
-    /// Whether to auto-publish the text post.
+    /// Publish with a single request instead of creating and then publishing a
+    /// container. It is not retried when its outcome is unknown, as a second
+    /// one could publish the post twice.
     #[serde(default)]
     pub auto_publish_text: bool,
     /// ID of the post being quoted.
@@ -197,6 +221,13 @@ pub struct TextPostContent {
     /// not prevent Meta's automatic AI labeling.
     #[serde(default)]
     pub is_made_with_ai: bool,
+    /// Also shares the post as a Story on the linked Instagram account. Needs
+    /// the `threads_share_to_instagram` scope.
+    #[serde(default, rename = "crossreshare_to_ig")]
+    pub share_to_instagram: bool,
+    /// Renders that Story in dark mode.
+    #[serde(default, rename = "crossreshare_to_ig_dark_mode")]
+    pub share_to_instagram_dark_mode: bool,
 }
 
 /// Content for creating an image post.
@@ -246,6 +277,13 @@ pub struct ImagePostContent {
     /// not prevent Meta's automatic AI labeling.
     #[serde(default)]
     pub is_made_with_ai: bool,
+    /// Also shares the post as a Story on the linked Instagram account. Needs
+    /// the `threads_share_to_instagram` scope.
+    #[serde(default, rename = "crossreshare_to_ig")]
+    pub share_to_instagram: bool,
+    /// Renders that Story in dark mode.
+    #[serde(default, rename = "crossreshare_to_ig_dark_mode")]
+    pub share_to_instagram_dark_mode: bool,
 }
 
 /// Content for creating a video post.
@@ -295,6 +333,13 @@ pub struct VideoPostContent {
     /// not prevent Meta's automatic AI labeling.
     #[serde(default)]
     pub is_made_with_ai: bool,
+    /// Also shares the post as a Story on the linked Instagram account. Needs
+    /// the `threads_share_to_instagram` scope.
+    #[serde(default, rename = "crossreshare_to_ig")]
+    pub share_to_instagram: bool,
+    /// Renders that Story in dark mode.
+    #[serde(default, rename = "crossreshare_to_ig_dark_mode")]
+    pub share_to_instagram_dark_mode: bool,
 }
 
 /// Content for creating a carousel post.
@@ -342,6 +387,51 @@ pub struct CarouselPostContent {
     /// not prevent Meta's automatic AI labeling.
     #[serde(default)]
     pub is_made_with_ai: bool,
+    /// Also shares the post as a Story on the linked Instagram account. Needs
+    /// the `threads_share_to_instagram` scope.
+    #[serde(default, rename = "crossreshare_to_ig")]
+    pub share_to_instagram: bool,
+    /// Renders that Story in dark mode.
+    #[serde(default, rename = "crossreshare_to_ig_dark_mode")]
+    pub share_to_instagram_dark_mode: bool,
+}
+
+/// Content of a media container, made from a reference to any of the
+/// `*PostContent` types.
+#[derive(Debug, Clone, Copy)]
+pub enum ContainerContent<'a> {
+    /// A text post.
+    Text(&'a TextPostContent),
+    /// An image post.
+    Image(&'a ImagePostContent),
+    /// A video post.
+    Video(&'a VideoPostContent),
+    /// A carousel post.
+    Carousel(&'a CarouselPostContent),
+}
+
+impl<'a> From<&'a TextPostContent> for ContainerContent<'a> {
+    fn from(content: &'a TextPostContent) -> Self {
+        Self::Text(content)
+    }
+}
+
+impl<'a> From<&'a ImagePostContent> for ContainerContent<'a> {
+    fn from(content: &'a ImagePostContent) -> Self {
+        Self::Image(content)
+    }
+}
+
+impl<'a> From<&'a VideoPostContent> for ContainerContent<'a> {
+    fn from(content: &'a VideoPostContent) -> Self {
+        Self::Video(content)
+    }
+}
+
+impl<'a> From<&'a CarouselPostContent> for ContainerContent<'a> {
+    fn from(content: &'a CarouselPostContent) -> Self {
+        Self::Carousel(content)
+    }
 }
 
 /// Paginated response containing multiple posts.

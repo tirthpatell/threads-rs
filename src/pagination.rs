@@ -9,11 +9,11 @@ use crate::types::search::SearchOptions;
 // ---------------------------------------------------------------------------
 
 fn next_cursor(paging: &crate::types::pagination::Paging) -> Option<String> {
-    paging
-        .cursors
-        .as_ref()
-        .and_then(|c| c.after.clone())
-        .or_else(|| paging.after.clone())
+    let cursor = paging.cursors.as_ref().and_then(|c| c.after.clone());
+    [cursor, paging.after.clone()]
+        .into_iter()
+        .flatten()
+        .find(|cursor| !cursor.is_empty())
 }
 
 // ---------------------------------------------------------------------------
@@ -27,6 +27,7 @@ pub struct PostIterator<'a> {
     options: PostsOptions,
     cursor: Option<String>,
     done: bool,
+    collected: Vec<Post>,
 }
 
 impl<'a> PostIterator<'a> {
@@ -38,6 +39,7 @@ impl<'a> PostIterator<'a> {
             options: options.unwrap_or_default(),
             cursor: None,
             done: false,
+            collected: Vec::new(),
         }
     }
 
@@ -50,6 +52,7 @@ impl<'a> PostIterator<'a> {
         let mut opts = self.options.clone();
         if let Some(ref c) = self.cursor {
             opts.after = Some(c.clone());
+            opts.before = None; // The API refuses both
         }
 
         let resp = self
@@ -57,11 +60,9 @@ impl<'a> PostIterator<'a> {
             .get_user_posts(&self.user_id, Some(&opts))
             .await?;
 
-        if let Some(c) = next_cursor(&resp.paging) {
-            self.cursor = Some(c);
-        } else {
-            self.done = true;
-        }
+        let next = next_cursor(&resp.paging);
+        self.done = next.is_none() || next == opts.after;
+        self.cursor = next;
 
         if resp.data.is_empty() {
             self.done = true;
@@ -80,17 +81,18 @@ impl<'a> PostIterator<'a> {
     pub fn reset(&mut self) {
         self.cursor = None;
         self.done = false;
+        self.collected.clear();
     }
 
-    /// Collect all remaining pages into a single `Vec<Post>`.
+    /// Collect all remaining pages into a single `Vec<Post>`. If a page fails,
+    /// call it again to continue from there: the pages before it are kept.
     pub async fn collect_all(&mut self) -> crate::Result<Vec<Post>> {
-        let mut all = Vec::new();
         while self.has_next() {
             if let Some(resp) = self.next().await? {
-                all.extend(resp.data);
+                self.collected.extend(resp.data);
             }
         }
-        Ok(all)
+        Ok(std::mem::take(&mut self.collected))
     }
 }
 
@@ -105,6 +107,7 @@ pub struct ReplyIterator<'a> {
     options: RepliesOptions,
     cursor: Option<String>,
     done: bool,
+    collected: Vec<Post>,
 }
 
 impl<'a> ReplyIterator<'a> {
@@ -116,6 +119,7 @@ impl<'a> ReplyIterator<'a> {
             options: options.unwrap_or_default(),
             cursor: None,
             done: false,
+            collected: Vec::new(),
         }
     }
 
@@ -128,15 +132,14 @@ impl<'a> ReplyIterator<'a> {
         let mut opts = self.options.clone();
         if let Some(ref c) = self.cursor {
             opts.after = Some(c.clone());
+            opts.before = None; // The API refuses both
         }
 
         let resp = self.client.get_replies(&self.post_id, Some(&opts)).await?;
 
-        if let Some(c) = next_cursor(&resp.paging) {
-            self.cursor = Some(c);
-        } else {
-            self.done = true;
-        }
+        let next = next_cursor(&resp.paging);
+        self.done = next.is_none() || next == opts.after;
+        self.cursor = next;
 
         if resp.data.is_empty() {
             self.done = true;
@@ -155,17 +158,18 @@ impl<'a> ReplyIterator<'a> {
     pub fn reset(&mut self) {
         self.cursor = None;
         self.done = false;
+        self.collected.clear();
     }
 
-    /// Collect all remaining pages into a single `Vec<Post>`.
+    /// Collect all remaining pages into a single `Vec<Post>`. If a page fails,
+    /// call it again to continue from there: the pages before it are kept.
     pub async fn collect_all(&mut self) -> crate::Result<Vec<Post>> {
-        let mut all = Vec::new();
         while self.has_next() {
             if let Some(resp) = self.next().await? {
-                all.extend(resp.data);
+                self.collected.extend(resp.data);
             }
         }
-        Ok(all)
+        Ok(std::mem::take(&mut self.collected))
     }
 }
 
@@ -180,6 +184,7 @@ pub struct SearchIterator<'a> {
     options: SearchOptions,
     cursor: Option<String>,
     done: bool,
+    collected: Vec<Post>,
 }
 
 impl<'a> SearchIterator<'a> {
@@ -195,6 +200,7 @@ impl<'a> SearchIterator<'a> {
             options: options.unwrap_or_default(),
             cursor: None,
             done: false,
+            collected: Vec::new(),
         }
     }
 
@@ -207,15 +213,14 @@ impl<'a> SearchIterator<'a> {
         let mut opts = self.options.clone();
         if let Some(ref c) = self.cursor {
             opts.after = Some(c.clone());
+            opts.before = None; // The API refuses both
         }
 
         let resp = self.client.keyword_search(&self.query, Some(&opts)).await?;
 
-        if let Some(c) = next_cursor(&resp.paging) {
-            self.cursor = Some(c);
-        } else {
-            self.done = true;
-        }
+        let next = next_cursor(&resp.paging);
+        self.done = next.is_none() || next == opts.after;
+        self.cursor = next;
 
         if resp.data.is_empty() {
             self.done = true;
@@ -234,16 +239,17 @@ impl<'a> SearchIterator<'a> {
     pub fn reset(&mut self) {
         self.cursor = None;
         self.done = false;
+        self.collected.clear();
     }
 
-    /// Collect all remaining pages into a single `Vec<Post>`.
+    /// Collect all remaining pages into a single `Vec<Post>`. If a page fails,
+    /// call it again to continue from there: the pages before it are kept.
     pub async fn collect_all(&mut self) -> crate::Result<Vec<Post>> {
-        let mut all = Vec::new();
         while self.has_next() {
             if let Some(resp) = self.next().await? {
-                all.extend(resp.data);
+                self.collected.extend(resp.data);
             }
         }
-        Ok(all)
+        Ok(std::mem::take(&mut self.collected))
     }
 }

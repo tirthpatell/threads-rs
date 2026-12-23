@@ -50,7 +50,6 @@ impl Client {
             ));
         }
 
-        let token = self.access_token().await;
         let mut params = HashMap::new();
 
         let metric_str = if metrics.is_empty() {
@@ -61,8 +60,7 @@ impl Client {
         params.insert("metric".into(), metric_str);
 
         let path = format!("/{}/insights", post_id);
-        let resp = self.http_client.get(&path, params, &token).await?;
-        resp.json()
+        self.get_json(&path, params).await
     }
 
     /// Get insights for a user account.
@@ -81,7 +79,6 @@ impl Client {
             ));
         }
 
-        let token = self.access_token().await;
         let mut params = HashMap::new();
 
         let metric_str = if metrics.is_empty() {
@@ -99,8 +96,7 @@ impl Client {
         params.insert("period".into(), period_str);
 
         let path = format!("/{}/threads_insights", user_id);
-        let resp = self.http_client.get(&path, params, &token).await?;
-        resp.json()
+        self.get_json(&path, params).await
     }
 
     /// Get post insights with typed options.
@@ -118,7 +114,6 @@ impl Client {
             ));
         }
 
-        let token = self.access_token().await;
         let mut params = HashMap::new();
 
         let metric_str = match &opts.metrics {
@@ -147,8 +142,7 @@ impl Client {
         }
 
         let path = format!("/{}/insights", post_id);
-        let resp = self.http_client.get(&path, params, &token).await?;
-        resp.json()
+        self.get_json(&path, params).await
     }
 
     /// Get account insights with typed options.
@@ -166,7 +160,6 @@ impl Client {
             ));
         }
 
-        let token = self.access_token().await;
         let mut params = HashMap::new();
 
         let metric_str = match &opts.metrics {
@@ -180,6 +173,10 @@ impl Client {
                 })
                 .collect::<Vec<_>>()
                 .join(","),
+            // followers_count does not support a time range
+            _ if opts.since.is_some() || opts.until.is_some() => {
+                "views,likes,replies,reposts,quotes".to_owned()
+            }
             _ => "views,likes,replies,reposts,quotes,followers_count".to_owned(),
         };
         params.insert("metric".into(), metric_str);
@@ -210,7 +207,6 @@ impl Client {
         }
 
         let path = format!("/{}/threads_insights", user_id);
-        let resp = self.http_client.get(&path, params, &token).await?;
-        resp.json()
+        self.get_json(&path, params).await
     }
 }

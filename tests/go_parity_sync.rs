@@ -10,6 +10,7 @@ use chrono::Utc;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use threads_rs::Error;
 use threads_rs::client::{Client, Config, TokenInfo};
 use threads_rs::types::TextPostContent;
 
@@ -233,7 +234,7 @@ async fn create_text_post_recovers_from_code_10_false_failure() {
         .mount(&server)
         .await;
 
-    // expect(1): code 10 must not be retried (it burns publish quota).
+    // Code 10 is not retried: the second publish is the one of the recovery.
     Mock::given(method("POST"))
         .and(path("/user-1/threads_publish"))
         .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
@@ -242,7 +243,7 @@ async fn create_text_post_recovers_from_code_10_false_failure() {
                 "code": 10
             }
         })))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
 
@@ -306,6 +307,15 @@ async fn create_text_post_surfaces_original_error_when_container_errored() {
         .and(path("/container-1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "container-1",
+            "status": "FINISHED"
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/container-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "container-1",
             "status": "ERROR",
             "error_message": "processing failed"
         })))
@@ -321,8 +331,8 @@ async fn create_text_post_surfaces_original_error_when_container_errored() {
     assert!(msg.contains("permission"), "unexpected error: {msg}");
 }
 
-/// Errors that aren't the known false-failure pattern (code 10) must not
-/// trigger recovery at all — no extra Meta round-trips.
+/// A refused publish must not trigger recovery at all: the container's status
+/// is checked once before the publish, and not after it.
 #[tokio::test]
 async fn create_text_post_does_not_attempt_recovery_for_other_errors() {
     let server = MockServer::start().await;
@@ -343,15 +353,13 @@ async fn create_text_post_does_not_attempt_recovery_for_other_errors() {
         .mount(&server)
         .await;
 
-    // No container-status mock: a recovery attempt would 404 loudly, but the
-    // real assertion is expect(0) below.
     Mock::given(method("GET"))
         .and(path("/container-1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "container-1",
             "status": "PUBLISHED"
         })))
-        .expect(0)
+        .expect(1)
         .mount(&server)
         .await;
 
@@ -363,8 +371,8 @@ async fn create_text_post_does_not_attempt_recovery_for_other_errors() {
     assert!(err.to_string().contains("Invalid parameter"));
 }
 
-/// Multiple posts matching the recovery window is ambiguous — fail closed
-/// and surface the original publish error.
+/// Multiple posts matching the recovery window is ambiguous — fail closed. The
+/// container is published, so the error says that the post is live.
 #[tokio::test]
 async fn recovery_fails_closed_on_ambiguous_match() {
     let server = MockServer::start().await;
@@ -411,4 +419,8 @@ async fn recovery_fails_closed_on_ambiguous_match() {
         .await
         .expect_err("ambiguous match must fail closed");
     assert!(err.to_string().contains("GraphMethodException"));
+    assert!(
+        matches!(err, Error::PostFetch { post_id: None, .. }),
+        "{err:?}"
+    );
 }

@@ -125,6 +125,11 @@ impl RateLimiter {
         inner.enabled && inner.rate_limited && Utc::now() < inner.reset_time
     }
 
+    async fn is_enforced(&self) -> bool {
+        let inner = self.inner.read().await;
+        inner.enabled && inner.rate_limited
+    }
+
     /// Blocks until it's safe to make a request.
     /// Only blocks when actually rate-limited by the API.
     pub async fn wait(&self) -> crate::Result<()> {
@@ -177,11 +182,21 @@ impl RateLimiter {
                 (wait_time, inner.reset_time)
             };
 
-            tokio::time::sleep(wait_duration).await;
+            // In short steps, as the limit can be lifted or turned off meanwhile
+            let mut left = wait_duration;
+            while !left.is_zero() && self.is_enforced().await {
+                let step = left.min(Duration::from_secs(1));
+                tokio::time::sleep(step).await;
+                left -= step;
+            }
 
-            // Check if rate limit was extended while sleeping
+            // Check if rate limit was extended while sleeping. A success sets a
+            // later reset time too, but lifts the limit.
             let mut inner = self.inner.write().await;
-            if inner.reset_time > original_reset {
+            if !inner.enabled {
+                return Ok(());
+            }
+            if inner.rate_limited && inner.reset_time > original_reset {
                 continue;
             }
             inner.rate_limited = false;
@@ -192,9 +207,8 @@ impl RateLimiter {
 
     /// Updates rate limit state from API response headers.
     ///
-    /// A successful response (with rate limit headers) confirms the client
-    /// is no longer in a consecutive rate-limit run, so the backoff counter
-    /// is reset.
+    /// A response that leaves requests in the window lifts the limit and resets
+    /// the backoff counter.
     pub async fn update_from_headers(&self, info: &RateLimitInfo) {
         let mut inner = self.inner.write().await;
         if info.limit > 0 {
@@ -204,9 +218,10 @@ impl RateLimiter {
         if info.reset > Utc::now() {
             inner.reset_time = info.reset;
         }
-        // A successful response means we are no longer in a consecutive rate-limit run.
-        inner.rate_limited = false;
-        inner.consecutive_rate_limits = 0;
+        if info.remaining > 0 {
+            inner.rate_limited = false;
+            inner.consecutive_rate_limits = 0;
+        }
         tracing::debug!(
             limit = info.limit,
             remaining = info.remaining,
@@ -256,10 +271,11 @@ impl RateLimiter {
         used >= threshold
     }
 
-    /// Returns `true` if the API has rate-limited us and the window hasn't reset.
+    /// Returns `true` if the API has rate-limited us and the window hasn't
+    /// reset. Always `false` while the rate limiter is disabled.
     pub async fn is_rate_limited(&self) -> bool {
         let inner = self.inner.read().await;
-        inner.rate_limited && Utc::now() < inner.reset_time
+        inner.enabled && inner.rate_limited && Utc::now() < inner.reset_time
     }
 
     /// Resets the rate limiter to its initial state.
@@ -353,6 +369,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_a_success_ends_the_wait() {
+        let rl = RateLimiter::new(&RateLimiterConfig::default());
+        rl.mark_rate_limited(Utc::now() + chrono::Duration::milliseconds(200))
+            .await;
+        let lifted = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            rl.update_from_headers(&RateLimitInfo {
+                limit: 100,
+                remaining: 99,
+                reset: Utc::now() + chrono::Duration::hours(1),
+                retry_after: None,
+            })
+            .await;
+            assert!(!rl.should_wait().await);
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(5), rl.wait());
+        let (waited, ()) = tokio::join!(waited, lifted);
+        waited.expect("held back until the new reset time").unwrap();
+    }
+
+    #[tokio::test]
     async fn test_disable_enable() {
         let rl = RateLimiter::new(&RateLimiterConfig::default());
         let reset = Utc::now() + chrono::Duration::minutes(5);
@@ -366,5 +403,30 @@ mod tests {
         // Re-enable restores rate limiting
         rl.enable().await;
         assert!(rl.should_wait().await);
+    }
+
+    #[tokio::test]
+    async fn test_waiting_ends_when_the_limit_does() {
+        for disable in [false, true] {
+            let limiter = RateLimiter::new(&RateLimiterConfig::default());
+            let reset = Utc::now() + chrono::Duration::hours(1);
+            limiter.mark_rate_limited(reset).await;
+            let end = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if disable {
+                    return limiter.disable().await;
+                }
+                let info = RateLimitInfo {
+                    limit: 100,
+                    remaining: 99,
+                    reset,
+                    retry_after: None,
+                };
+                limiter.update_from_headers(&info).await;
+            };
+            let wait = tokio::time::timeout(Duration::from_secs(5), limiter.wait());
+            let (waited, ()) = tokio::join!(wait, end);
+            waited.expect("still waiting").unwrap();
+        }
     }
 }

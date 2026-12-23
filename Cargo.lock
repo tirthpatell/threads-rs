@@ -1454,10 +1454,11 @@ dependencies = [
 
 [[package]]
 name = "threads-rs"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "base64",
  "chrono",
+ "futures-util",
  "rand",
  "regex",
  "reqwest",

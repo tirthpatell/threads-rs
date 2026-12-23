@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::ids::{ContainerId, PostId, UserId};
-use super::time::ThreadsTime;
+use super::time::{ThreadsTime, optional_time};
 
 /// Controls who can reply to a post.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +59,7 @@ pub enum SearchMode {
 /// GIF provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GifProvider {
-    /// Tenor GIF provider. Deprecated: Tenor API will be sunsetted by March 31, 2026.
+    /// Tenor GIF provider. Threads dropped it on March 31, 2026.
     #[serde(rename = "TENOR")]
     Tenor,
     /// Giphy GIF provider.
@@ -87,6 +87,9 @@ pub enum ReplyAudience {
     /// Only followers can reply.
     #[serde(rename = "FOLLOWERS_ONLY")]
     FollowersOnly,
+    /// Any value this library doesn't know yet.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Visibility/moderation status of a post.
@@ -110,6 +113,9 @@ pub enum HideStatus {
     /// Post is restricted.
     #[serde(rename = "RESTRICTED")]
     Restricted,
+    /// Any value this library doesn't know yet.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Media type for posts.
@@ -164,32 +170,37 @@ pub struct PollAttachment {
 }
 
 /// Poll results and voting statistics.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PollResult {
     /// First poll option text.
     pub option_a: String,
     /// Second poll option text.
     pub option_b: String,
     /// Third poll option (optional).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub option_c: Option<String>,
     /// Fourth poll option (optional).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub option_d: Option<String>,
     /// Vote percentage for option A.
     pub option_a_votes_percentage: f64,
     /// Vote percentage for option B.
     pub option_b_votes_percentage: f64,
     /// Vote percentage for option C.
-    #[serde(default)]
     pub option_c_votes_percentage: f64,
     /// Vote percentage for option D.
-    #[serde(default)]
     pub option_d_votes_percentage: f64,
     /// Total number of votes cast.
     pub total_votes: i64,
-    /// When the poll expires.
-    pub expiration_timestamp: ThreadsTime,
+    /// When the poll expires. The API returns this and the votes only if the
+    /// request names them, as the default fields do.
+    #[serde(
+        default,
+        deserialize_with = "optional_time",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expiration_timestamp: Option<ThreadsTime>,
 }
 
 /// Spoiler entity within text content.
@@ -277,7 +288,8 @@ pub struct RepostContent {
 }
 
 /// Quota configuration for a specific operation type.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct QuotaConfig {
     /// Total quota allowed.
     pub quota_total: i64,
@@ -297,12 +309,13 @@ pub struct TextEntitiesResponse {
 pub struct RecentSearch {
     /// The search query string.
     pub query: String,
-    /// Timestamp of when the search was performed, in **milliseconds** since Unix epoch.
+    /// Timestamp of when the search was performed, in seconds since the Unix epoch.
     pub timestamp: i64,
 }
 
 /// Current API quota usage and limits.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PublishingLimits {
     /// Post creation quota used.
     pub quota_usage: i64,
@@ -429,6 +442,10 @@ mod tests {
         // post in the listed window could carry a newly introduced type).
         let back: MediaType = serde_json::from_str(r#""SOME_FUTURE_TYPE""#).unwrap();
         assert_eq!(back, MediaType::Unknown);
+        let back: ReplyAudience = serde_json::from_str(r#""SOMEONE_NEW""#).unwrap();
+        assert_eq!(back, ReplyAudience::Unknown);
+        let back: HideStatus = serde_json::from_str(r#""SOMEHOW""#).unwrap();
+        assert_eq!(back, HideStatus::Unknown);
     }
 
     #[test]

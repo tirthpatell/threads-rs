@@ -10,6 +10,7 @@ use crate::client::{Client, TokenInfo};
 use crate::constants::TOKEN_TYPE_BEARER;
 use crate::error;
 use crate::http::RequestBody;
+use crate::token::{LONG_LIVED_LIFETIME, expiry, missing_token_error};
 
 // ---------------------------------------------------------------------------
 // OAuth response types
@@ -45,7 +46,9 @@ pub struct LongLivedTokenResponse {
     /// canonical spelling.
     #[serde(default)]
     pub token_type: Option<String>,
-    /// Token lifetime in seconds (typically 5184000 for 60 days).
+    /// Token lifetime in seconds (typically 5184000 for 60 days). Zero if the
+    /// API does not return it.
+    #[serde(default)]
     pub expires_in: i64,
 }
 
@@ -56,18 +59,24 @@ pub struct DebugTokenResponse {
     pub data: DebugTokenData,
 }
 
-/// Inner payload of a debug-token response.
+/// Inner payload of a debug-token response. The API leaves out most of it for
+/// an invalid token.
 #[derive(Debug, Deserialize)]
 pub struct DebugTokenData {
     /// Whether the token is currently valid.
+    #[serde(default)]
     pub is_valid: bool,
-    /// Unix timestamp when the token expires.
+    /// Unix timestamp when the token expires. Zero if it has no expiry.
+    #[serde(default)]
     pub expires_at: i64,
     /// Unix timestamp when the token was issued.
+    #[serde(default)]
     pub issued_at: i64,
     /// OAuth scopes granted to the token.
+    #[serde(default)]
     pub scopes: Vec<String>,
     /// App-scoped user ID.
+    #[serde(default)]
     pub user_id: String,
     /// Token type: "USER" or "APP".
     #[serde(default, rename = "type")]
@@ -176,7 +185,7 @@ impl Client {
         let scope = effective_scopes.join(",");
         let state = generate_state();
 
-        let mut url = url::Url::parse("https://www.threads.net/oauth/authorize")
+        let mut url = url::Url::parse("https://www.threads.com/oauth/authorize")
             .expect("static URL is valid");
 
         url.query_pairs_mut()
@@ -231,7 +240,9 @@ impl Client {
     /// mismatched values fail closed, preventing the CSRF attack described in
     /// RFC 6749 §10.12.
     ///
-    /// On success the token is stored via `set_token_info`.
+    /// On success the token is stored via `set_token_info`. An error of the
+    /// token storage is returned, but the client has the token by then: do not
+    /// exchange the code again.
     pub async fn exchange_code_for_token(
         &self,
         code: &str,
@@ -253,6 +264,17 @@ impl Client {
             ));
         }
 
+        // Threads appends "#_" to the redirect URL; it is not part of the code
+        let code = code.strip_suffix("#_").unwrap_or(code);
+        if code.is_empty() {
+            return Err(error::new_validation_error(
+                400,
+                "Authorization code is required",
+                "",
+                "code",
+            ));
+        }
+
         let cfg = self.config().clone();
 
         let mut form = HashMap::new();
@@ -268,8 +290,13 @@ impl Client {
             .await?;
 
         let token_resp: TokenResponse = resp.json()?;
+        if token_resp.access_token.is_empty() {
+            return Err(missing_token_error(&resp));
+        }
 
-        let expires_in = token_resp.expires_in.unwrap_or(3600);
+        let now = Utc::now();
+        // Short-lived tokens last an hour
+        let hour = std::time::Duration::from_secs(3600);
         let user_id = token_resp
             .user_id
             .map(|id| id.to_string())
@@ -279,9 +306,9 @@ impl Client {
         let token_info = TokenInfo {
             access_token: token_resp.access_token,
             token_type,
-            expires_at: Utc::now() + chrono::Duration::seconds(expires_in),
+            expires_at: expiry(now, token_resp.expires_in.unwrap_or(0), hour),
             user_id,
-            created_at: Utc::now(),
+            created_at: now,
         };
 
         self.set_token_info(token_info).await
@@ -291,82 +318,46 @@ impl Client {
     ///
     /// Requires that the client already holds a valid short-lived token.
     pub async fn get_long_lived_token(&self) -> crate::Result<()> {
-        let access_token = self.access_token().await;
-        if access_token.is_empty() {
-            return Err(error::new_authentication_error(
-                401,
-                "No access token available",
-                "Call exchange_code_for_token first",
-            ));
-        }
-
-        let cfg = self.config();
+        let current = self
+            .current_token("Call exchange_code_for_token first")
+            .await?;
 
         // SECURITY: The Graph API requires client_secret as a query parameter for
         // long-lived token exchange (GET /access_token). This means the secret appears
         // in server/proxy access logs. Always use HTTPS and ensure log access is restricted.
         let mut params = HashMap::new();
         params.insert("grant_type".into(), "th_exchange_token".into());
-        params.insert("client_secret".into(), cfg.client_secret.clone());
-        params.insert("access_token".into(), access_token.clone());
+        params.insert("client_secret".into(), self.config().client_secret.clone());
+        params.insert("access_token".into(), current.access_token.clone());
 
         let resp = self
             .http_client
-            .get("/access_token", params, &access_token)
+            .get("/access_token", params, &current.access_token)
             .await?;
 
-        let long_resp: LongLivedTokenResponse = resp.json()?;
-
-        let user_id = self.user_id().await;
-
-        let token_type = long_resp.normalized_token_type();
-        let token_info = TokenInfo {
-            access_token: long_resp.access_token,
-            token_type,
-            expires_at: Utc::now() + chrono::Duration::seconds(long_resp.expires_in),
-            user_id,
-            created_at: Utc::now(),
-        };
-
-        self.set_token_info(token_info).await
+        self.tokens.install_long_lived(&resp, &current).await
     }
 
     /// Refresh the current long-lived token, extending its expiry.
     ///
-    /// The token must still be valid (not expired) to be refreshed.
+    /// The token must be at least 24 hours old and not expired. Requests do
+    /// this on their own in the last hour before the expiry; call it yourself
+    /// (at most once a day) if your app can stay idle for that long.
     pub async fn refresh_token(&self) -> crate::Result<()> {
-        let access_token = self.access_token().await;
-        if access_token.is_empty() {
-            return Err(error::new_authentication_error(
-                401,
-                "No access token available",
-                "Cannot refresh without a valid token",
-            ));
-        }
-
-        let mut params = HashMap::new();
-        params.insert("grant_type".into(), "th_refresh_token".into());
-        params.insert("access_token".into(), access_token.clone());
-
-        let resp = self
-            .http_client
-            .get("/refresh_access_token", params, &access_token)
+        let current = self
+            .current_token("Cannot refresh without a valid token")
             .await?;
+        self.tokens.refresh(&self.http_client, &current).await
+    }
 
-        let long_resp: LongLivedTokenResponse = resp.json()?;
-
-        let user_id = self.user_id().await;
-
-        let token_type = long_resp.normalized_token_type();
-        let token_info = TokenInfo {
-            access_token: long_resp.access_token,
-            token_type,
-            expires_at: Utc::now() + chrono::Duration::seconds(long_resp.expires_in),
-            user_id,
-            created_at: Utc::now(),
-        };
-
-        self.set_token_info(token_info).await
+    /// The current token, or an authentication error with `details`.
+    async fn current_token(&self, details: &str) -> crate::Result<TokenInfo> {
+        let token = self.get_token_info().await;
+        token
+            .filter(|token| !token.access_token.is_empty())
+            .ok_or_else(|| {
+                error::new_authentication_error(401, "No access token available", details)
+            })
     }
 
     /// Inspect a token via the `/debug_token` endpoint.
@@ -439,22 +430,19 @@ impl Client {
         }
     }
 
-    /// Validate the current token and auto-refresh if expired.
+    /// Make sure the client has a token that is not expired.
     ///
-    /// Only attempts a refresh when the token exists but has expired.
-    /// Returns the original error for other failures (no token, empty token).
+    /// Refreshes a token that expires within the hour, as every request does. A
+    /// failed refresh is an error only when the token has expired: short-lived
+    /// tokens cannot be refreshed, and work until they expire.
     pub async fn ensure_valid_token(&self) -> crate::Result<()> {
-        match self.validate_token().await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                // Only refresh if we have a token that expired
-                if self.is_token_expired().await && self.get_token_info().await.is_some() {
-                    self.refresh_token().await
-                } else {
-                    Err(e)
-                }
-            }
-        }
+        let refreshed = self.refresh_if_due().await;
+        self.validate_token()
+            .await
+            .map_err(|expired| match refreshed {
+                Err(reason) => reason,
+                Ok(()) => expired,
+            })
     }
 
     /// Return debug information about the current token.
@@ -494,8 +482,7 @@ impl Client {
 
     /// Explicitly reload the token from storage.
     pub async fn load_token_from_storage(&self) -> crate::Result<()> {
-        let loaded = self.token_storage.load().await?;
-        self.set_token_info(loaded).await
+        self.tokens.reload().await
     }
 
     /// Store a token built from a previous `debug_token` response.
@@ -517,8 +504,10 @@ impl Client {
             ));
         }
 
-        let expires_at =
-            DateTime::<Utc>::from_timestamp(data.expires_at, 0).unwrap_or_else(Utc::now);
+        // A valid token without an expiry gets the usual lifetime
+        let expires_at = DateTime::<Utc>::from_timestamp(data.expires_at, 0)
+            .filter(|_| data.expires_at > 0)
+            .unwrap_or_else(|| Utc::now() + LONG_LIVED_LIFETIME);
 
         let created_at =
             DateTime::<Utc>::from_timestamp(data.issued_at, 0).unwrap_or_else(Utc::now);
@@ -623,7 +612,7 @@ mod tests {
         let client = Client::new(test_config()).await.unwrap();
         let (url, state) = client.get_auth_url(&[]);
 
-        assert!(url.starts_with("https://www.threads.net/oauth/authorize?"));
+        assert!(url.starts_with("https://www.threads.com/oauth/authorize?"));
         assert!(url.contains("client_id=test-client-id"));
         assert!(url.contains("redirect_uri="));
         assert!(url.contains("response_type=code"));

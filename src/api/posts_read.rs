@@ -1,14 +1,36 @@
-use std::collections::HashMap;
-
+use crate::api::request::Params;
 use crate::client::Client;
 use crate::constants;
 use crate::error;
 use crate::types::{Post, PostId, PostsOptions, PostsResponse, PublishingLimits, UserId};
-use crate::validation;
 
 impl Client {
-    /// Get a single post by ID with extended fields.
+    /// Get a single post by ID with extended fields. For posts of other users
+    /// these are the [`PUBLIC_POST_FIELDS`](constants::PUBLIC_POST_FIELDS).
     pub async fn get_post(&self, post_id: &PostId) -> crate::Result<Post> {
+        let result = self
+            .get_post_with_fields(post_id, &[constants::POST_EXTENDED_FIELDS])
+            .await;
+        match result {
+            Err(ref err)
+                if error::extract_base_fields(err)
+                    .is_some_and(|fields| fields.code == constants::ERR_CODE_PERMISSION) =>
+            {
+                self.get_post_with_fields(post_id, &[constants::PUBLIC_POST_FIELDS])
+                    .await
+            }
+            result => result,
+        }
+    }
+
+    /// Get only the given fields of a post, for example `id` and `text`. While
+    /// an app is in development mode, the API refuses some of the fields that
+    /// `get_post` requests for posts of other users.
+    pub async fn get_post_with_fields(
+        &self,
+        post_id: &PostId,
+        fields: &[&str],
+    ) -> crate::Result<Post> {
         if !post_id.is_valid() {
             return Err(error::new_validation_error(
                 0,
@@ -18,13 +40,13 @@ impl Client {
             ));
         }
 
-        let token = self.access_token().await;
-        let mut params = HashMap::new();
-        params.insert("fields".into(), constants::POST_EXTENDED_FIELDS.into());
-
-        let path = format!("/{}", post_id);
-        let resp = self.http_client.get(&path, params, &token).await?;
-        resp.json()
+        let fields = if fields.is_empty() {
+            constants::POST_EXTENDED_FIELDS.to_owned()
+        } else {
+            fields.join(",")
+        };
+        let params = Params::from([("fields".to_owned(), fields)]);
+        self.get_json(&format!("/{post_id}"), params).await
     }
 
     /// Get posts created by a user.
@@ -33,44 +55,8 @@ impl Client {
         user_id: &UserId,
         opts: Option<&PostsOptions>,
     ) -> crate::Result<PostsResponse> {
-        if !user_id.is_valid() {
-            return Err(error::new_validation_error(
-                0,
-                constants::ERR_EMPTY_USER_ID,
-                "",
-                "user_id",
-            ));
-        }
-
-        if let Some(opts) = opts {
-            validation::validate_posts_options(opts)?;
-        }
-
-        let token = self.access_token().await;
-        let mut params = HashMap::new();
-        params.insert("fields".into(), constants::POST_EXTENDED_FIELDS.into());
-
-        if let Some(opts) = opts {
-            if let Some(limit) = opts.limit {
-                params.insert("limit".into(), limit.to_string());
-            }
-            if let Some(ref before) = opts.before {
-                params.insert("before".into(), before.clone());
-            }
-            if let Some(ref after) = opts.after {
-                params.insert("after".into(), after.clone());
-            }
-            if let Some(since) = opts.since {
-                params.insert("since".into(), since.to_string());
-            }
-            if let Some(until) = opts.until {
-                params.insert("until".into(), until.to_string());
-            }
-        }
-
-        let path = format!("/{}/threads", user_id);
-        let resp = self.http_client.get(&path, params, &token).await?;
-        resp.json()
+        self.list_user_edge(user_id, "threads", opts, constants::POST_EXTENDED_FIELDS)
+            .await
     }
 
     /// Get posts where the user is mentioned.
@@ -82,44 +68,8 @@ impl Client {
         user_id: &UserId,
         opts: Option<&PostsOptions>,
     ) -> crate::Result<PostsResponse> {
-        if !user_id.is_valid() {
-            return Err(error::new_validation_error(
-                0,
-                constants::ERR_EMPTY_USER_ID,
-                "",
-                "user_id",
-            ));
-        }
-
-        if let Some(opts) = opts {
-            validation::validate_posts_options(opts)?;
-        }
-
-        let token = self.access_token().await;
-        let mut params = HashMap::new();
-        params.insert("fields".into(), constants::POST_EXTENDED_FIELDS.into());
-
-        if let Some(opts) = opts {
-            if let Some(limit) = opts.limit {
-                params.insert("limit".into(), limit.to_string());
-            }
-            if let Some(ref before) = opts.before {
-                params.insert("before".into(), before.clone());
-            }
-            if let Some(ref after) = opts.after {
-                params.insert("after".into(), after.clone());
-            }
-            if let Some(since) = opts.since {
-                params.insert("since".into(), since.to_string());
-            }
-            if let Some(until) = opts.until {
-                params.insert("until".into(), until.to_string());
-            }
-        }
-
-        let path = format!("/{}/mentions", user_id);
-        let resp = self.http_client.get(&path, params, &token).await?;
-        resp.json()
+        self.list_user_edge(user_id, "mentions", opts, constants::PUBLIC_POST_FIELDS)
+            .await
     }
 
     /// Get ghost posts for a user.
@@ -131,6 +81,18 @@ impl Client {
         user_id: &UserId,
         opts: Option<&PostsOptions>,
     ) -> crate::Result<PostsResponse> {
+        self.list_user_edge(user_id, "ghost_posts", opts, constants::GHOST_POST_FIELDS)
+            .await
+    }
+
+    /// Get one page of posts from an edge of a user.
+    pub(crate) async fn list_user_edge<T: serde::de::DeserializeOwned>(
+        &self,
+        user_id: &UserId,
+        edge: &str,
+        opts: Option<&PostsOptions>,
+        default_fields: &str,
+    ) -> crate::Result<T> {
         if !user_id.is_valid() {
             return Err(error::new_validation_error(
                 0,
@@ -139,63 +101,26 @@ impl Client {
                 "user_id",
             ));
         }
-
-        if let Some(opts) = opts {
-            validation::validate_posts_options(opts)?;
-        }
-
-        let token = self.access_token().await;
-        let mut params = HashMap::new();
-        params.insert("fields".into(), constants::GHOST_POST_FIELDS.into());
-
-        if let Some(opts) = opts {
-            if let Some(limit) = opts.limit {
-                params.insert("limit".into(), limit.to_string());
-            }
-            if let Some(ref before) = opts.before {
-                params.insert("before".into(), before.clone());
-            }
-            if let Some(ref after) = opts.after {
-                params.insert("after".into(), after.clone());
-            }
-            if let Some(since) = opts.since {
-                params.insert("since".into(), since.to_string());
-            }
-            if let Some(until) = opts.until {
-                params.insert("until".into(), until.to_string());
-            }
-        }
-
-        let path = format!("/{}/ghost_posts", user_id);
-        let resp = self.http_client.get(&path, params, &token).await?;
-        resp.json()
+        let path = format!("/{user_id}/{edge}");
+        self.list_posts(&path, Params::new(), opts, default_fields)
+            .await
     }
 
     /// Get the publishing rate limits for the authenticated user.
     pub async fn get_publishing_limits(&self) -> crate::Result<PublishingLimits> {
-        let user_id = self.user_id().await;
-        if user_id.is_empty() {
-            return Err(error::new_authentication_error(
-                401,
-                constants::ERR_EMPTY_USER_ID,
-                "No user ID available from token",
-            ));
-        }
-
-        let token = self.access_token().await;
-        let mut params = HashMap::new();
-        params.insert("fields".into(), constants::PUBLISHING_LIMIT_FIELDS.into());
-
-        let path = format!("/{}/threads_publishing_limit", user_id);
-        let resp = self.http_client.get(&path, params, &token).await?;
-
         // API wraps publishing limits in {"data": [PublishingLimits]}
         #[derive(serde::Deserialize)]
         struct Wrapper {
             data: Vec<PublishingLimits>,
         }
 
-        let wrapper: Wrapper = resp.json()?;
+        let user_id = self.own_token().await?.user_id;
+        let params = Params::from([(
+            "fields".to_owned(),
+            constants::PUBLISHING_LIMIT_FIELDS.to_owned(),
+        )]);
+        let path = format!("/{user_id}/threads_publishing_limit");
+        let wrapper: Wrapper = self.get_json(&path, params).await?;
         wrapper
             .data
             .into_iter()

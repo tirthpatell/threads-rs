@@ -8,6 +8,8 @@ pub mod ids;
 pub mod insights;
 /// Location and place types.
 pub mod location;
+/// oEmbed types.
+pub mod oembed;
 /// Pagination cursors and paged responses.
 pub mod pagination;
 /// Post creation and retrieval types.
@@ -16,6 +18,8 @@ pub mod post;
 pub mod search;
 /// Timestamp parsing and formatting.
 pub mod time;
+/// Trending topics types.
+pub mod trending;
 /// User profile types.
 pub mod user;
 
@@ -24,7 +28,9 @@ pub use common::*;
 pub use ids::*;
 pub use insights::*;
 pub use location::*;
+pub use oembed::*;
 pub use pagination::*;
 pub use post::*;
 pub use search::*;
+pub use trending::*;
 pub use user::*;

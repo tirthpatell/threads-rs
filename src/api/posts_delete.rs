@@ -1,18 +1,8 @@
+use crate::api::request::check_success;
 use crate::client::Client;
 use crate::constants;
 use crate::error;
 use crate::types::PostId;
-
-/// Response from the delete post endpoint.
-#[derive(Debug, serde::Deserialize)]
-struct DeleteResponse {
-    /// Whether the delete was successful. `None` when the field is absent.
-    #[serde(default)]
-    success: Option<bool>,
-    /// The deleted post's ID.
-    #[serde(default)]
-    deleted_id: Option<String>,
-}
 
 impl Client {
     /// Delete a post by ID. Returns the deleted post ID.
@@ -26,24 +16,10 @@ impl Client {
             ));
         }
 
-        let token = self.access_token().await;
+        let token = self.request_token().await?;
         let path = format!("/{}", post_id);
-        let resp = self.http_client.delete(&path, &token).await?;
-
-        if let Ok(del_resp) = serde_json::from_slice::<DeleteResponse>(&resp.body) {
-            if del_resp.success == Some(false) {
-                return Err(error::new_api_error(
-                    0,
-                    "Delete request returned success=false",
-                    "",
-                    "",
-                ));
-            }
-            if let Some(id) = del_resp.deleted_id {
-                return Ok(id);
-            }
-        }
-
-        Ok(post_id.to_string())
+        let resp = self.http_client.delete(&path, &token.access_token).await?;
+        let deleted_id = check_success(&resp, "delete the post")?;
+        Ok(deleted_id.unwrap_or_else(|| post_id.to_string()))
     }
 }
