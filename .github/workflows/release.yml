@@ -7,7 +7,6 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-Dwarnings"
-  # The same as in ci.yml, or the cache of its tests does not fit
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
@@ -17,14 +16,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: test
-          save-if: false
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - run: cargo nextest run --all-targets --test-threads 16
+      # No cache: this job holds the token, and what one tag saves no other can read.
+      - run: cargo test --all-targets
       - run: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
