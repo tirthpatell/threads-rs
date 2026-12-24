@@ -6,47 +6,66 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-Dwarnings"
+  # Backtraces keep their line numbers; full debug info only costs build time.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  # The branch rules ask for the names of these jobs, "Semver Check" excepted.
   check:
     name: Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lint
+          save-if: false
       - run: cargo check --all-targets
 
   test:
     name: Test
     runs-on: ubuntu-latest
-    needs: check
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --all-targets
+        with:
+          shared-key: test
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # Many tests wait for a clock, so more of them than processors can run at once.
+      - run: cargo nextest run --all-targets --test-threads 16
 
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
-    needs: check
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lint
       - run: cargo clippy --all-targets -- -D warnings
 
   fmt:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -55,11 +74,10 @@ jobs:
   doc:
     name: Documentation
     runs-on: ubuntu-latest
-    needs: check
     env:
       RUSTDOCFLAGS: "-Dwarnings"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --no-deps
@@ -68,7 +86,7 @@ jobs:
     name: MSRV
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.85.0
       - uses: Swatinem/rust-cache@v2
       # MSRV applies to the library only; dev-dependencies (e.g. wiremock)
@@ -78,12 +96,14 @@ jobs:
   semver:
     name: Semver Check
     runs-on: ubuntu-latest
-    # Only run when a previous version has been published to crates.io
-    if: github.event_name == 'pull_request'
-    needs: check
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+        id: rust
+      - uses: actions/cache@v6
+        with:
+          path: semver-checks/target
+          key: semver-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: semver-${{ steps.rust.outputs.cachekey }}-
       - uses: obi1kenobi/cargo-semver-checks-action@v2
