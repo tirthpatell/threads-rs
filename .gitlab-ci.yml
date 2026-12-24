@@ -32,7 +32,7 @@ test:
 
 msrv:
   script:
-    - cargo +1.85.0 check --lib
+    - rustup run --install 1.85.0 cargo check --lib
 
 audit:
   script:
