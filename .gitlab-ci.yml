@@ -1,68 +1,40 @@
 variables:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-Dwarnings"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # Each job keeps what it compiled for the next run.
+  CARGO_TARGET_DIR: $CI_BUILDS_DIR/.cargo-target/$CI_PROJECT_PATH_SLUG/$CI_JOB_NAME
 
-stages:
-  - check
-  - test
+default:
+  interruptible: true
+  before_script:
+    # What an older compiler made is of no use any more.
+    - mkdir -p "$CARGO_TARGET_DIR"; rustc -V | cmp -s - "$CARGO_TARGET_DIR/rustc" || { rm -rf "$CARGO_TARGET_DIR"; mkdir -p "$CARGO_TARGET_DIR"; rustc -V > "$CARGO_TARGET_DIR/rustc"; }
 
-fmt:
-  stage: check
+workflow:
   rules:
     - if: $CI_COMMIT_BRANCH == "main"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-  script:
-    - cargo fmt --all -- --check
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/
 
-check:
-  stage: check
-  rules:
-    - if: $CI_COMMIT_BRANCH == "main"
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-  script:
-    - cargo check --all-targets
-
-test:
-  stage: test
-  rules:
-    - if: $CI_COMMIT_BRANCH == "main"
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-  script:
-    - cargo test --all-targets
-
-clippy:
-  stage: test
-  rules:
-    - if: $CI_COMMIT_BRANCH == "main"
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-  script:
-    - cargo clippy --all-targets -- -D warnings
-
-doc:
-  stage: test
-  rules:
-    - if: $CI_COMMIT_BRANCH == "main"
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+# Clippy finds all that `cargo check` finds.
+lint:
   variables:
     RUSTDOCFLAGS: "-Dwarnings"
   script:
+    - cargo fmt --all -- --check
+    - cargo clippy --all-targets -- -D warnings
     - cargo doc --no-deps
 
-msrv:
-  stage: check
-  rules:
-    - if: $CI_COMMIT_BRANCH == "main"
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+test:
   script:
-    - rustup override set 1.85.0
-    - cargo check --lib
-    - rustup override unset
+    - cargo test --all-targets
+
+msrv:
+  script:
+    - cargo +1.85.0 check --lib
 
 audit:
-  stage: check
-  rules:
-    - if: $CI_COMMIT_BRANCH == "main"
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   script:
     - command -v cargo-audit >/dev/null || cargo install cargo-audit --locked
     - cargo audit
